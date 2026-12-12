@@ -236,7 +236,7 @@ export class App {
       body: h('div', { class: 'pal' }, this.el.palGrid, this.el.activeIdx,
         h('div', { class: 'pal-tools' },
           ib(ICONS.open, 'Import palette (PNG, GPL, HEX, ASE, JSON, TXT, .vox)', () => this.importPaletteDialog()),
-          ib(ICONS.save, 'Export palette (PNG, GPL, HEX, ASE, JSON, TXT)', () => this.exportPaletteDialog()),
+          ib(ICONS.save, 'Save palette (shows up in Presets)', () => this.savePalettePreset()),
           ib(ICONS.swatches, 'Presets', (e) => this.presetMenu(e)),
           ib(ICONS.more, 'More', (e) => this.paletteMenu(e)),
         )),
@@ -1013,8 +1013,26 @@ export class App {
     }
   }
 
+  /** Save the current palette (with materials and row names) into the palettes folder. */
+  private async savePalettePreset() {
+    const name = await promptText('Save palette', 'My palette', 'Save');
+    if (!name) return;
+    const dir = await this.api.palettesDir();
+    const file = this.join(dir, `${name.replace(/[\\/:*?"<>|]/g, '_')}.vox`);
+    if (await this.api.exists(file)) {
+      const r = await ask({ type: 'question', title: 'Save palette', message: `Replace "${name}"?`, buttons: ['Replace', 'Cancel'], defaultId: 0, cancelId: 1 });
+      if (r !== 0) return;
+    }
+    try {
+      await this.api.writeFile(file, writeVox(new VoxelGrid(), this.doc.palette, this.doc.materials, undefined, this.doc.paletteNotes));
+      toast('Palette saved');
+    } catch (err) { this.error('Could not save palette', err); }
+  }
+
   private paletteMenu(e: MouseEvent) {
     showMenu([
+      { label: 'Export palette…', action: () => this.exportPaletteDialog() },
+      'sep',
       { label: 'Sort by hue', action: () => this.sortPalette('hue') },
       { label: 'Sort by brightness', action: () => this.sortPalette('lum') },
       { label: 'Remove unused colours', action: () => this.compactPalette() },
