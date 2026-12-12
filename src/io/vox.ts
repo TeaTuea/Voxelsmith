@@ -51,6 +51,8 @@ export interface VoxReadResult {
   palette: Palette;
   models: number;
   materials: Material[];
+  /** Voxelsmith's own settings (VSMX chunk; other apps skip it) */
+  extra?: Record<string, unknown>;
 }
 
 export function readVox(data: Uint8Array): VoxReadResult {
@@ -62,6 +64,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
   let palette: Palette | null = null;
   let pendingSize: [number, number, number] | null = null;
   const materials = defaultMaterials();
+  let extra: Record<string, unknown> | undefined;
 
   const readChunk = (end: number) => {
     while (r.pos < end && r.left >= 12) {
@@ -89,6 +92,8 @@ export function readVox(data: Uint8Array): VoxReadResult {
           colors.push((R << 16) | (G << 8) | B);
         }
         palette = new Palette(colors);
+      } else if (id === 'VSMX') {
+        try { extra = JSON.parse(new TextDecoder().decode(r.bytes(contentSize))); } catch { /* ignore */ }
       } else if (id === 'MATL') {
         const mid = r.i32();
         const d = readDict(r);
@@ -187,7 +192,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
       }
     }
   }
-  return { grid, palette: pal, models: models.length, materials };
+  return { grid, palette: pal, models: models.length, materials, extra };
 }
 
 function writeString(w: BinWriter, s: string) {
@@ -213,7 +218,7 @@ function chunk(w: BinWriter, id: string, content: (w: BinWriter) => void) {
 
 export const VOX_TILE = 256;
 
-export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material[]): Uint8Array {
+export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material[], extra?: Record<string, unknown>): Uint8Array {
   // gather voxels in vox space, bucketed into 256³ tiles
   const tiles = new Map<string, { origin: [number, number, number]; vox: number[]; min: number[]; max: number[] }>();
   let gmin = [Infinity, Infinity, Infinity];
@@ -300,6 +305,7 @@ export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material
       chunk(w, 'MATL', (w) => { w.i32(i); writeDict(w, d); });
     }
   }
+  if (extra) chunk(w, 'VSMX', (w) => w.bytes(new TextEncoder().encode(JSON.stringify(extra))));
   w.setI32(childAt, w.pos - childStart);
   return w.result();
 }

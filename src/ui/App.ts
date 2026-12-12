@@ -33,7 +33,7 @@ interface Settings {
 const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
 
 const MODEL_FILTERS = [
-  { name: 'Voxel models', extensions: ['vsmith', 'vox'] },
+  { name: 'Voxel models', extensions: ['vox', 'vsmith'] },
   { name: 'Voxelsmith project', extensions: ['vsmith'] },
   { name: 'VOX model', extensions: ['vox'] },
 ];
@@ -53,7 +53,6 @@ export class App {
   private editSerial = 0;
   private autosavedSerial = 0;
   private lastAutosave = Date.now();
-  private voxSaveConfirmed = false;
 
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
@@ -289,15 +288,13 @@ export class App {
     // ---- projects
     this.el.projList = h('div', { class: 'proj-list' });
     this.el.projList.addEventListener('contextmenu', (e) => { if (e.target === this.el.projList) { e.preventDefault(); this.projMenu(e, null); } });
-    this.el.projUp = h('button', { class: 'icon-btn', title: 'Up', onclick: () => this.projGo(this.parentDir(this.projCwd)) }, icon(ICONS.up));
-    this.el.projDir = h('button', { class: 'proj-dir', onclick: () => this.projGo(this.parentDir(this.projCwd)) });
     D.add({
       id: 'projects', title: 'Projects', grow: true,
       actions: [
-        h('button', { class: 'icon-btn', title: 'New model', onclick: () => this.projNewModel() }, icon(ICONS.file)),
-        h('button', { class: 'icon-btn', title: 'New folder', onclick: () => this.projNewFolder() }, icon(ICONS.folder)),
+        h('button', { class: 'icon-btn', title: 'New model', onclick: () => this.projNewModel(this.projectsDir) }, icon(ICONS.file)),
+        h('button', { class: 'icon-btn', title: 'New folder', onclick: () => this.projNewFolder(this.projectsDir) }, icon(ICONS.folder)),
       ],
-      body: h('div', { class: 'proj' }, h('div', { class: 'proj-path' }, this.el.projUp, this.el.projDir), this.el.projList),
+      body: h('div', { class: 'proj' }, this.el.projList),
     });
 
     // ---- edit (collapsible sections, Magica-style)
@@ -524,8 +521,11 @@ export class App {
   }
 
   // ================================================================ projects
-  /** folder currently shown in the projects panel (inside or equal to projectsDir) */
+  /** folder new files go into by default (last folder clicked in the tree) */
   projCwd = '';
+  /** expanded folders in the tree */
+  private projOpen = new Set<string>(JSON.parse(localStorage.getItem('projOpen') || '[]'));
+  private projRefreshing = 0;
 
   private parentDir(p: string) {
     const i = Math.max(p.lastIndexOf('/'), p.lastIndexOf('\\'));
@@ -535,46 +535,71 @@ export class App {
     return `${dir}${dir.includes('\\') && !dir.includes('/') ? '\\' : '/'}${name}`;
   }
 
-  private projGo(dir: string) {
-    if (dir.length < this.projectsDir.length) dir = this.projectsDir;
+  private toggleFolder(dir: string) {
+    if (this.projOpen.has(dir)) this.projOpen.delete(dir); else this.projOpen.add(dir);
+    localStorage.setItem('projOpen', JSON.stringify([...this.projOpen]));
     this.projCwd = dir;
     this.refreshProjects();
   }
 
+  /** Magica-style tree: root folder, expandable sub-folders, model names. */
   private async refreshProjects() {
     if (!this.projectsDir) this.projectsDir = await this.api.projectsDefaultDir();
+    this.projectsDir = this.projectsDir.replace(/[\\/]+$/, '');
     if (!this.projCwd || !this.projCwd.startsWith(this.projectsDir)) this.projCwd = this.projectsDir;
-    const dir = this.projCwd;
-    const atRoot = dir === this.projectsDir;
-    this.el.projUp.style.display = atRoot ? 'none' : '';
-    this.el.projDir.textContent = dir.split(/[\\/]/).pop() || dir;
-    this.el.projDir.title = dir;
-    const list = await this.api.projectsList(dir);
-    const L = this.el.projList;
-    L.innerHTML = '';
-    if (!list) { if (!atRoot) { this.projGo(this.parentDir(dir)); } return; }
-    for (const d of list.dirs) {
-      const row = h('button', {
-        class: 'proj-card folder', title: d.name,
-        onclick: () => this.projGo(d.path),
-        oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, { path: d.path, name: d.name, dir: true }); },
-      }, h('div', { class: 'proj-ph' }, icon(ICONS.folder)), h('span', { class: 'proj-name' }, d.name));
-      this.dragTarget(row, d.path);
-      L.append(row);
-    }
-    for (const f of list.files) {
-      const cur = f.path === this.doc.filePath;
-      const thumb = f.thumb ? h('img', { src: f.thumb, alt: '' }) : h('div', { class: 'proj-ph' }, icon(ICONS.voxel), f.name.split('.').pop()!.toUpperCase());
-      const row = h('button', {
-        class: 'proj-card' + (cur ? ' cur' : ''), draggable: true,
-        title: `${f.name}\n${new Date(f.mtime).toLocaleString()}`,
-        onclick: () => { if (!cur) this.openPath(f.path); },
-        oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, { path: f.path, name: f.name, dir: false }); },
-        ondragstart: (e: DragEvent) => { e.dataTransfer!.setData('text/x-vsmith-path', f.path); },
-      }, thumb, h('span', { class: 'proj-name' }, f.name.replace(/\.(vsmith|vox)$/i, '')));
-      L.append(row);
-    }
-    if (!atRoot) this.dragTarget(this.el.projUp, this.parentDir(dir));
+    const serial = ++this.projRefreshing;
+    const rows: HTMLElement[] = [];
+    const rootName = this.projectsDir.split(/[\\/]/).pop() || this.projectsDir;
+    const rootOpen = !this.projOpen.has('!' + this.projectsDir);
+    const root = h('button', {
+      class: 'tree-row root' + (rootOpen ? ' open' : ''), title: this.projectsDir,
+      onclick: () => { const k = '!' + this.projectsDir; if (this.projOpen.has(k)) this.projOpen.delete(k); else this.projOpen.add(k); localStorage.setItem('projOpen', JSON.stringify([...this.projOpen])); this.refreshProjects(); },
+      oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, null, this.projectsDir); },
+    }, h('span', { class: 'tw' }), rootName);
+    this.dragTarget(root, this.projectsDir);
+    rows.push(root);
+    const walk = async (dir: string, depth: number) => {
+      const list = await this.api.projectsList(dir);
+      if (!list) return;
+      for (const d of list.dirs) {
+        const open = this.projOpen.has(d.path);
+        const row = h('button', {
+          class: 'tree-row folder' + (open ? ' open' : ''), title: d.name, style: { paddingLeft: `${6 + depth * 14}px` },
+          onclick: () => this.toggleFolder(d.path),
+          oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, { path: d.path, name: d.name, dir: true }, d.path); },
+        }, h('span', { class: 'tw' }), d.name);
+        this.dragTarget(row, d.path);
+        rows.push(row);
+        if (open) await walk(d.path, depth + 1);
+      }
+      for (const f of list.files) {
+        const cur = f.path === this.doc.filePath;
+        const row = h('button', {
+          class: 'tree-row file' + (cur ? ' cur' : ''), draggable: true, style: { paddingLeft: `${6 + depth * 14 + 12}px` },
+          title: `${f.name}\n${new Date(f.mtime).toLocaleString()}`,
+          onclick: () => { this.projCwd = dir; if (!cur) this.openPath(f.path); },
+          oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, { path: f.path, name: f.name, dir: false }, dir); },
+          ondragstart: (e: DragEvent) => { e.dataTransfer!.setData('text/x-vsmith-path', f.path); },
+        }, f.name.replace(/\.(vsmith|vox)$/i, ''));
+        if (f.thumb) row.addEventListener('mouseenter', () => this.showThumb(row, f.thumb!), { once: false });
+        rows.push(row);
+      }
+    };
+    if (rootOpen) await walk(this.projectsDir, 1);
+    if (serial !== this.projRefreshing) return; // a newer refresh started
+    this.el.projList.replaceChildren(...rows);
+  }
+
+  private thumbTip: HTMLElement | null = null;
+  private showThumb(row: HTMLElement, src: string) {
+    this.thumbTip?.remove();
+    const r = row.getBoundingClientRect();
+    const tip = h('img', { class: 'thumb-tip', src, alt: '' });
+    tip.style.top = `${r.top}px`;
+    tip.style.left = `${r.left - 132}px`;
+    document.body.append(tip);
+    this.thumbTip = tip;
+    row.addEventListener('mouseleave', () => { tip.remove(); if (this.thumbTip === tip) this.thumbTip = null; }, { once: true });
   }
 
   /** Dropping a project file on a folder moves it there. */
@@ -600,18 +625,18 @@ export class App {
     this.refreshProjects();
   }
 
-  private projMenu(e: MouseEvent, item: { path: string; name: string; dir: boolean } | null) {
+  private projMenu(e: MouseEvent, item: { path: string; name: string; dir: boolean } | null, dir = this.projectsDir) {
     const here: MenuEntry[] = [
-      { label: 'New model', action: () => this.projNewModel() },
-      { label: 'New folder', action: () => this.projNewFolder() },
+      { label: 'New model', action: () => this.projNewModel(dir) },
+      { label: 'New folder', action: () => this.projNewFolder(dir) },
       'sep',
-      { label: 'Open in file manager', action: () => this.api.openFolder(this.projCwd) },
+      { label: 'Open in file manager', action: () => this.api.openFolder(dir) },
       { label: 'Choose folder…', action: () => this.chooseProjectsDir() },
       { label: 'Refresh', action: () => this.refreshProjects() },
     ];
     if (!item) { showMenu(here, e.clientX, e.clientY); return; }
     showMenu([
-      { label: 'Open', action: () => (item.dir ? this.projGo(item.path) : this.openPath(item.path)) },
+      ...(!item.dir ? [{ label: 'Open', action: () => this.openPath(item.path) }] : []),
       { label: 'Rename', action: () => this.projRename(item) },
       ...(!item.dir ? [{ label: 'Duplicate', action: () => this.projDuplicate(item.path, item.name) }] : []),
       { label: 'Delete', action: () => this.projDelete(item) },
@@ -628,24 +653,26 @@ export class App {
     }
   }
 
-  private async projNewModel() {
+  private async projNewModel(dir: string) {
     if (!(await this.confirmDiscard())) return;
-    const name = await promptText('New model', await this.freeName(this.projCwd, 'model', '.vsmith'), 'Create');
+    const name = await promptText('New model', await this.freeName(dir, 'model', '.vox'), 'Create');
     if (!name) return;
-    const file = this.join(this.projCwd, /\.(vsmith|vox)$/i.test(name) ? name : `${name}.vsmith`);
+    this.projCwd = dir;
+    if (dir !== this.projectsDir) this.projOpen.add(dir);
+    const file = this.join(dir, /\.(vsmith|vox)$/i.test(name) ? name : `${name}.vox`);
     if (await this.api.exists(file)) { toast('Name taken'); return; }
     this.doc.load(new VoxelGrid(), new Palette());
     this.doc.filePath = this.doc.savePath = null;
-    this.voxSaveConfirmed = false;
     await this.api.autosaveClear();
     this.vp.frameBox(null);
     await this.writeProjectTo(file);
   }
 
-  private async projNewFolder() {
-    const name = await promptText('New folder', await this.freeName(this.projCwd, 'folder', ''), 'Create');
+  private async projNewFolder(dir: string) {
+    const name = await promptText('New folder', await this.freeName(dir, 'folder', ''), 'Create');
     if (!name) return;
-    try { await this.api.mkdir(this.join(this.projCwd, name)); } catch (err) { this.error('Could not create folder', err); }
+    if (dir !== this.projectsDir) this.projOpen.add(dir);
+    try { await this.api.mkdir(this.join(dir, name)); } catch (err) { this.error('Could not create folder', err); }
     this.refreshProjects();
   }
 
@@ -1375,7 +1402,6 @@ export class App {
     if (!(await this.confirmDiscard())) return;
     this.doc.load(new VoxelGrid(), new Palette());
     this.doc.filePath = this.doc.savePath = null;
-    this.voxSaveConfirmed = false;
     await this.api.autosaveClear();
     this.renderTitle();
     this.refreshProjects();
@@ -1412,12 +1438,13 @@ export class App {
         const r = readVox(data);
         ({ grid, palette } = r);
         mats = r.materials;
-        this.doc.savePath = null;
+        bounds = r.extra?.bounds as typeof bounds;
+        render = r.extra?.render as Partial<RenderSettings> | undefined;
+        this.doc.savePath = path;
         if (r.models > 1) toast(`Merged ${r.models} models`);
       } else throw new Error('Unsupported file type');
       this.doc.load(grid, palette, bounds, mats, render);
       this.doc.filePath = path;
-      this.voxSaveConfirmed = false;
       this.ed.cancelOp();
       await this.api.addRecent(path);
       this.recent = await this.api.recent();
@@ -1439,38 +1466,15 @@ export class App {
   async save(): Promise<boolean> {
     this.ed.cancelFloat();
     this.doc.end();
-    if (this.doc.savePath) return this.writeProjectTo(this.doc.savePath);
-    const fp = this.doc.filePath;
-    if (fp && /\.vox$/i.test(fp)) {
-      if (!this.voxSaveConfirmed) {
-        const r = await ask({
-          type: 'question',
-          title: 'Save .vox file',
-          message: `Save back to ${this.docName()}?`,
-          detail: 'A .vox file stores voxels and the palette. Save as a Voxelsmith project (.vsmith) to also keep the model size settings.',
-          buttons: ['Save .vox', 'Save as project…', 'Cancel'],
-          defaultId: 0, cancelId: 2,
-        });
-        if (r === 2) return false;
-        if (r === 1) return this.saveAs();
-        this.voxSaveConfirmed = true;
-      }
-      try {
-        await this.api.writeFile(fp, writeVox(this.doc.grid, this.doc.palette, this.doc.materials), true);
-        this.afterSave();
-        return true;
-      } catch (err) {
-        this.error('Could not save', err);
-        return false;
-      }
-    }
+    const fp = this.doc.savePath ?? this.doc.filePath;
+    if (fp) return this.writeProjectTo(fp);
     return this.saveAs();
   }
 
   async saveAs(): Promise<boolean> {
     this.ed.cancelFloat();
     const stem = this.docName().replace(/\.[^.]+$/, '');
-    const p = await this.api.saveDialog(this.inProjects(`${stem}.vsmith`), [{ name: 'Voxelsmith project', extensions: ['vsmith'] }], 'Save project');
+    const p = await this.api.saveDialog(this.inProjects(`${stem}.vox`), [{ name: 'VOX model', extensions: ['vox'] }, { name: 'Voxelsmith project', extensions: ['vsmith'] }], 'Save');
     if (!p) return false;
     return this.writeProjectTo(p);
   }
@@ -1482,7 +1486,10 @@ export class App {
 
   private async writeProjectTo(p: string) {
     try {
-      await this.api.writeFile(p, await this.projectBytes(true), true);
+      const bytes = /\.vox$/i.test(p)
+        ? writeVox(this.doc.grid, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render })
+        : await this.projectBytes(true);
+      await this.api.writeFile(p, bytes, true);
       this.doc.savePath = p;
       this.doc.filePath = p;
       this.afterSave();
