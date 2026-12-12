@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webFrame } from 'electron';
 
 type Filter = { name: string; extensions: string[] };
 export interface OpenedFile { path: string; name: string; data: Uint8Array }
@@ -22,6 +22,7 @@ const api = {
   projectsList: (dir: string): Promise<{ path: string; name: string; mtime: number; thumb: string | null }[] | null> => ipcRenderer.invoke('projects:list', dir),
   openDir: (title?: string, defaultPath?: string): Promise<string | null> => ipcRenderer.invoke('dialog:open-dir', title, defaultPath),
   onFocus: (fn: () => void) => ipcRenderer.on('app:focus', fn),
+  setZoom: (f: number) => webFrame.setZoomFactor(f),
   launchFile: (): Promise<string | null> => ipcRenderer.invoke('app:launch-file'),
   version: (): Promise<string> => ipcRenderer.invoke('app:version'),
   setTitle: (t: string) => ipcRenderer.send('win:title', t),

@@ -25,8 +25,9 @@ interface Settings {
   showGrid: boolean;
   xraySelect: boolean;
   invertY: boolean;
+  uiScale: number;
 }
-const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false };
+const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
 
 const MODEL_FILTERS = [
   { name: 'Voxel models', extensions: ['vsmith', 'vox'] },
@@ -54,9 +55,9 @@ export class App {
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
   dock = new Dock({
-    cols: { pal: ['palette', 'colour'], tools: ['tools'], right: ['projects', 'model', 'selection', 'history'] },
+    cols: { pal: ['palette', 'colour'], tools: ['tools'], edit: ['edit'], right: ['projects', 'history'] },
     collapsed: [],
-    widths: { pal: 176, tools: 112, right: 248 },
+    widths: { pal: 196, tools: 128, edit: 150, right: 210 },
   });
   projectsDir = localStorage.getItem('projectsDir') || '';
 
@@ -123,35 +124,64 @@ export class App {
       }),
     );
     this.el.title = h('div', { class: 'doc-title' });
-    this.el.size = h('div', { class: 'size-pill', title: 'Model size in voxels (width × height × depth)' });
     this.el.undoBtn = h('button', { class: 'icon-btn', title: `Undo (${MOD}+Z)`, onclick: () => this.undo() }, icon(ICONS.undo));
     this.el.redoBtn = h('button', { class: 'icon-btn', title: `Redo (${MOD}+Shift+Z)`, onclick: () => this.redo() }, icon(ICONS.redo));
-    const header = h('header', { class: 'topbar' }, menubar, h('div', { class: 'top-mid' }, this.el.undoBtn, this.el.redoBtn, this.el.title), this.el.size);
+    const header = h('header', { class: 'topbar' }, menubar, h('div', { class: 'top-mid' }, this.el.title), h('div', { class: 'top-right' }, this.el.undoBtn, this.el.redoBtn));
 
     this.el.canvas = h('canvas', { class: 'view-canvas', tabindex: 0 });
     this.el.floatBar = h('div', { class: 'float-bar' });
     this.el.views = this.buildViewButtons();
-    this.el.empty = h('div', { class: 'empty-hint' }, 'Click to place');
-    const main = h('main', { class: 'viewport' }, this.el.canvas, this.el.views, this.el.floatBar, this.el.empty);
+    const main = h('main', { class: 'viewport' },
+      this.buildSizeBar(),
+      h('div', { class: 'view-area' }, this.el.canvas, this.el.floatBar),
+      this.el.views,
+    );
 
     this.el.hint = h('span', { class: 'st-hint' });
     this.el.hoverInfo = h('span', { class: 'st-hover' });
     this.el.count = h('span', { class: 'st-count' });
     const status = h('footer', { class: 'statusbar' }, this.el.hint, this.el.hoverInfo, this.el.count);
-    root.append(header, h('div', { class: 'workspace' }, this.dock.cols.pal, this.dock.splitter('pal', 1), this.dock.cols.tools, this.dock.splitter('tools', 1), main, this.dock.splitter('right', -1), this.dock.cols.right), status);
+    root.append(header, h('div', { class: 'workspace' }, this.dock.cols.pal, this.dock.splitter('pal', 1), this.dock.cols.tools, this.dock.splitter('tools', 1), main, this.dock.splitter('edit', -1), this.dock.cols.edit, this.dock.splitter('right', -1), this.dock.cols.right), status);
   }
 
   private buildViewButtons() {
     const views: [string, Parameters<Viewport['cam']['view']>[0], string][] = [
       ['Front', 'front', 'Numpad 1'], ['Back', 'back', `${MOD}+Numpad 1`], ['Left', 'left', `${MOD}+Numpad 3`],
-      ['Right', 'right', 'Numpad 3'], ['Top', 'top', 'Numpad 7'], ['Iso', 'iso', 'Numpad 0'],
+      ['Right', 'right', 'Numpad 3'], ['Top', 'top', 'Numpad 7'],
     ];
-    this.el.orthoBtn = h('button', { title: 'Toggle orthographic / perspective (Numpad 5)', onclick: () => this.toggleOrtho() }, 'Persp');
-    return h('div', { class: 'view-btns' },
-      ...views.map(([l, v, k]) => h('button', { title: `${l} view (${k})`, onclick: () => this.vp.cam.view(v) }, l)),
-      h('span', { class: 'sep' }),
-      this.el.orthoBtn,
-      h('button', { title: 'Frame the model (F)', onclick: () => this.frame() }, 'Frame'),
+    this.el.perspBtn = h('button', { title: 'Perspective (Numpad 5)', onclick: () => this.setOrtho(false) }, 'Pers');
+    this.el.orthoBtn = h('button', { title: 'Orthographic (Numpad 5)', onclick: () => this.setOrtho(true) }, 'Orth');
+    this.el.gridBtn = h('button', { title: 'Grid (G)', onclick: () => this.toggleGrid() }, 'Grid');
+    return h('div', { class: 'vbar bottom' },
+      h('button', { title: 'Frame model (F)', onclick: () => this.frame() }, icon(ICONS.center)),
+      h('span', { class: 'gap' }),
+      ...views.map(([l, v, k]) => h('button', { title: `${l} (${k})`, onclick: () => this.vp.cam.view(v) }, l)),
+      h('button', { title: 'Isometric (Numpad 0)', onclick: () => this.vp.cam.view('iso') }, 'Iso'),
+      h('span', { class: 'gap' }),
+      this.el.perspBtn, this.el.orthoBtn,
+      h('span', { class: 'gap' }),
+      this.el.gridBtn,
+    );
+  }
+
+  /** Size readout above the view. Typing a size switches to a fixed size. */
+  private buildSizeBar() {
+    this.el.lockBtn = h('button', { class: 'lock', onclick: () => this.setBoundsMode(this.doc.bounds.mode === 'auto' ? 'manual' : 'auto') });
+    const dimInputs = [0, 1, 2].map((i) => {
+      const t = ['Width (X)', 'Height (Y)', 'Depth (Z)'][i];
+      const inp = h('input', { type: 'number', min: 1, class: 'dim', 'aria-label': t, title: t });
+      inp.addEventListener('change', () => {
+        if (this.doc.bounds.mode === 'auto') this.setBoundsMode('manual');
+        this.resizeFromInputs();
+      });
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+      return inp;
+    });
+    (this.el as unknown as { dimInputs: HTMLInputElement[] }).dimInputs = dimInputs;
+    return h('div', { class: 'vbar top' },
+      h('span', { class: 'gap' }),
+      this.el.lockBtn, ...dimInputs,
+      h('span', { class: 'gap' }),
     );
   }
 
@@ -255,56 +285,35 @@ export class App {
       body: h('div', { class: 'proj' }, this.el.projDir, this.el.projList),
     });
 
-    // ---- model size
-    this.el.modeAuto = h('button', { title: 'Size follows what you build', onclick: () => this.setBoundsMode('auto') }, 'Auto-fit');
-    this.el.modeFixed = h('button', { title: 'Lock to a size you type; edits outside are blocked', onclick: () => this.setBoundsMode('manual') }, 'Fixed');
-    const dimInputs = [0, 1, 2].map((i) => {
-      const t = ['Width (X)', 'Height (Y)', 'Depth (Z)'][i];
-      const inp = h('input', { type: 'number', min: 1, class: 'dim', 'aria-label': t, title: t });
-      inp.addEventListener('change', () => this.resizeFromInputs());
-      return inp;
-    });
-    this.el.dims = h('div', { class: 'dims' });
-    dimInputs.forEach((d, i) => this.el.dims.append(h('label', null, ['W', 'H', 'D'][i], d)));
-    (this.el as unknown as { dimInputs: HTMLInputElement[] }).dimInputs = dimInputs;
-    this.el.anchor = h('select', { title: 'Which side stays put when you resize' },
-      h('option', { value: 'center' }, 'Grow from centre'),
-      h('option', { value: 'min' }, 'Grow from corner'),
-    );
+    // ---- edit
+    const eb = (label: string, title: string, fn: () => void) => h('button', { title, onclick: fn }, label);
+    const sec = (name: string, ...kids: HTMLElement[]) => h('div', { class: 'esec' }, h('div', { class: 'esec-t' }, name), ...kids);
     D.add({
-      id: 'model', title: 'Model size',
-      body: h('div', null,
-        h('div', { class: 'seg' }, this.el.modeAuto, this.el.modeFixed),
-        this.el.dims,
-        h('div', { class: 'row' }, this.el.anchor),
-        h('div', { class: 'btn-grid three' },
-          h('button', { title: 'Set the fixed size to exactly fit the voxels', onclick: () => this.fitToContent() }, 'Fit'),
-          h('button', { title: 'Delete voxels outside the fixed size', onclick: () => this.cropToBounds() }, 'Crop'),
-          h('button', { title: 'Move the model so it sits centred on the grid at the origin', onclick: () => this.recenter() }, 'Center'),
-        ),
+      id: 'edit', title: 'Edit',
+      body: h('div', { class: 'edit' },
+        sec('Selection',
+          h('div', { class: 'g2' },
+            eb('Copy', `${MOD}+C`, () => this.ed.copy()), eb('Cut', `${MOD}+X`, () => this.ed.cut()),
+            eb('Paste', `${MOD}+V`, () => this.ed.paste()), eb('Dup', `Duplicate (${MOD}+D)`, () => this.ed.duplicate()),
+            eb('Move', 'M', () => this.ed.moveSelection()), eb('Delete', 'Del', () => this.ed.deleteSelection()),
+            eb('All', `${MOD}+A`, () => this.ed.selectAll()), eb('None', 'Esc', () => this.ed.selectNone()),
+            eb('Invert', `${MOD}+I`, () => this.ed.invertSelection()), eb('Paint', 'Fill selection with the colour', () => this.ed.paintSelection()),
+          )),
+        sec('Rotate 90°', h('div', { class: 'g3' },
+          eb('X', 'Rotate selection (or model) around X', () => this.transform('rot', 0)),
+          eb('Y', 'Rotate selection (or model) around Y', () => this.transform('rot', 1)),
+          eb('Z', 'Rotate selection (or model) around Z', () => this.transform('rot', 2)))),
+        sec('Flip', h('div', { class: 'g3' },
+          eb('X', 'Flip selection (or model) on X', () => this.transform('flip', 0)),
+          eb('Y', 'Flip selection (or model) on Y', () => this.transform('flip', 1)),
+          eb('Z', 'Flip selection (or model) on Z', () => this.transform('flip', 2)))),
+        sec('Model', h('div', { class: 'g2' },
+          eb('Fit size', 'Fixed size that fits the voxels', () => this.fitToContent()),
+          eb('Crop', 'Delete voxels outside the fixed size', () => this.cropToBounds()),
+          eb('Center', 'Center the model on the grid', () => this.recenter()),
+          eb('Clear', 'Delete every voxel', () => this.clearModel()))),
+        this.el.selInfo = h('div', { class: 'sel-info' }),
       ),
-    });
-
-    // ---- selection
-    this.el.selInfo = h('div', { class: 'sel-info' });
-    const xray = h('input', { type: 'checkbox', checked: this.settings.xraySelect, onchange: (e: Event) => {
-      this.settings.xraySelect = (e.target as HTMLInputElement).checked;
-      this.saveSettings();
-    } });
-    D.add({
-      id: 'selection', title: 'Selection',
-      body: h('div', null, this.el.selInfo,
-        h('div', { class: 'btn-grid four' },
-          h('button', { title: `Copy (${MOD}+C)`, onclick: () => this.ed.copy() }, 'Copy'),
-          h('button', { title: `Cut (${MOD}+X)`, onclick: () => this.ed.cut() }, 'Cut'),
-          h('button', { title: `Paste (${MOD}+V)`, onclick: () => this.ed.paste() }, 'Paste'),
-          h('button', { title: `Duplicate (${MOD}+D)`, onclick: () => this.ed.duplicate() }, 'Dup'),
-          h('button', { title: 'Move selection (M)', onclick: () => this.ed.moveSelection() }, 'Move'),
-          h('button', { title: 'Delete selection (Del)', onclick: () => this.ed.deleteSelection() }, 'Delete'),
-          h('button', { title: 'Paint selection with the active colour', onclick: () => this.ed.paintSelection() }, 'Paint'),
-          h('button', { title: 'Clear selection (Esc)', onclick: () => this.ed.selectNone() }, 'None'),
-        ),
-        h('label', { class: 'check', title: 'Box select also picks voxels hidden behind others' }, xray, 'Select through model')),
     });
 
     // ---- history
@@ -323,7 +332,7 @@ export class App {
     const L = this.el.projList;
     L.innerHTML = '';
     if (!list) { L.append(h('div', { class: 'note' }, 'Folder missing')); return; }
-    if (!list.length) { L.append(h('div', { class: 'note' }, 'Empty')); return; }
+    if (!list.length) return;
     for (const f of list) {
       const cur = f.path === this.doc.filePath;
       const thumb = f.thumb ? h('img', { src: f.thumb, alt: '' }) : h('div', { class: 'proj-ph' }, icon(ICONS.voxel), f.name.split('.').pop()!.toUpperCase());
@@ -449,18 +458,15 @@ export class App {
 
   private renderSize() {
     const d = this.doc.bounds.dims();
-    const mode = this.doc.bounds.mode;
-    this.el.size.textContent = d[0] ? `${d[0]} × ${d[1]} × ${d[2]}${mode === 'manual' ? '  (fixed)' : ''}` : 'empty';
-    this.el.size.classList.toggle('fixed', mode === 'manual');
-    this.el.modeAuto.classList.toggle('on', mode === 'auto');
-    this.el.modeFixed.classList.toggle('on', mode === 'manual');
+    const fixed = this.doc.bounds.mode === 'manual';
+    this.el.lockBtn.textContent = fixed ? 'Fixed' : 'Auto';
+    this.el.lockBtn.title = fixed ? 'Fixed size — click to auto-fit' : 'Auto-fit size — click (or type a size) to fix it';
+    this.el.lockBtn.classList.toggle('on', fixed);
     const inputs = (this.el as unknown as { dimInputs: HTMLInputElement[] }).dimInputs;
     inputs.forEach((inp, i) => {
-      inp.disabled = mode === 'auto';
+      inp.classList.toggle('fixed', fixed);
       if (document.activeElement !== inp) inp.value = String(d[i] || 0);
     });
-    (this.el.anchor as HTMLSelectElement).disabled = mode === 'auto';
-    this.el.empty.style.display = this.doc.grid.count ? 'none' : '';
   }
 
   private renderHistory() {
@@ -557,6 +563,7 @@ export class App {
       { label: 'Deselect', shortcut: 'Esc', action: () => this.ed.selectNone() },
       { label: 'Invert selection', shortcut: `${MOD}+I`, action: () => this.ed.invertSelection() },
       { label: 'Select active colour', action: () => this.ed.selectColor(this.ed.color) },
+      { label: 'Box select through model', checked: () => this.settings.xraySelect, action: () => { this.settings.xraySelect = !this.settings.xraySelect; this.saveSettings(); } },
       'sep',
       { label: 'Select tool', shortcut: 'S', action: () => this.ed.setTool('select') },
     ];
@@ -569,6 +576,7 @@ export class App {
       v('Front', 'front', 'Num 1'), v('Back', 'back', `${MOD}+Num 1`), v('Right', 'right', 'Num 3'), v('Left', 'left', `${MOD}+Num 3`),
       v('Top', 'top', 'Num 7'), v('Bottom', 'bottom', `${MOD}+Num 7`), v('Isometric', 'iso', 'Num 0'),
       { label: 'Orthographic', shortcut: 'Num 5', checked: () => this.vp.cam.orthographic, action: () => this.toggleOrtho() },
+      { label: 'UI size', submenu: () => [1, 1.15, 1.3, 1.5, 1.75].map((z) => ({ label: `${Math.round(z * 100)}%`, checked: () => this.settings.uiScale === z, action: () => { this.settings.uiScale = z; this.saveSettings(); } })) },
       'sep',
       { label: 'Invert up/down orbit', checked: () => this.settings.invertY, action: () => { this.settings.invertY = !this.settings.invertY; this.saveSettings(); } },
       { label: 'Reset panel layout', action: () => this.dock.reset() },
@@ -602,11 +610,11 @@ export class App {
 
   private paletteMenu(e: MouseEvent) {
     showMenu([
-      { label: 'Sort by hue (model keeps its look)', action: () => this.sortPalette('hue') },
-      { label: 'Sort by brightness (model keeps its look)', action: () => this.sortPalette('lum') },
+      { label: 'Sort by hue', action: () => this.sortPalette('hue') },
+      { label: 'Sort by brightness', action: () => this.sortPalette('lum') },
       { label: 'Remove unused colours', action: () => this.compactPalette() },
       'sep',
-      { label: 'Reset to default palette', action: () => this.doc.replacePalette(defaultPalette(), 'Reset palette') },
+      { label: 'Reset palette', action: () => this.doc.replacePalette(defaultPalette(), 'Reset palette') },
     ], e.clientX, e.clientY);
   }
 
@@ -732,7 +740,7 @@ export class App {
     if (this.doc.bounds.mode !== 'manual') return;
     const inputs = (this.el as unknown as { dimInputs: HTMLInputElement[] }).dimInputs;
     const size = inputs.map((i) => Math.max(1, Math.min(4096, Math.round(+i.value || 1)))) as Vec3;
-    const anchor: Vec3 = (this.el.anchor as HTMLSelectElement).value === 'center' ? [0.5, 0, 0.5] : [0, 0, 0];
+    const anchor: Vec3 = [0.5, 0, 0.5];
     this.doc.setBounds(() => this.doc.bounds.resize(size, anchor), `Resize to ${size.join('×')}`);
   }
 
@@ -780,6 +788,38 @@ export class App {
       cmd.redo = () => { origRedo(); this.doc.bounds.min = [...after] as Vec3; };
       this.doc.emit('bounds');
     }
+  }
+
+  /** Rotate 90° or flip the selection (or the whole model when nothing is selected), in place. */
+  private transform(kind: 'rot' | 'flip', axis: number) {
+    if (this.ed.busy) return;
+    let coords = this.doc.selectedCoords();
+    const whole = coords.length === 0;
+    if (whole) { coords = []; this.doc.grid.forEach((x, y, z) => coords.push([x, y, z])); }
+    if (!coords.length) return;
+    const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (const p of coords) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], p[a]); max[a] = Math.max(max[a], p[a]); }
+    const size: Vec3 = [max[0] - min[0] + 1, max[1] - min[1] + 1, max[2] - min[2] + 1];
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    const vox = coords.map((p) => ({ p, c: this.doc.grid.get(p[0], p[1], p[2]) }));
+    const out: [Vec3, number][] = [];
+    for (const { p, c } of vox) {
+      const l = [p[0] - min[0], p[1] - min[1], p[2] - min[2]];
+      const n = [...l];
+      if (kind === 'flip') n[axis] = size[axis] - 1 - l[axis];
+      else {
+        n[u] = l[v]; n[v] = size[u] - 1 - l[u];
+        // keep the box centred where it was
+        n[u] += Math.floor((size[u] - size[v]) / 2);
+        n[v] += Math.floor((size[v] - size[u]) / 2);
+      }
+      out.push([[n[0] + min[0], n[1] + min[1], n[2] + min[2]], c]);
+    }
+    this.doc.begin(`${kind === 'rot' ? 'Rotate' : 'Flip'} ${'XYZ'[axis]}`);
+    for (const { p } of vox) this.doc.set(p[0], p[1], p[2], 0, true);
+    for (const [q, c] of out) this.doc.set(q[0], q[1], q[2], c, true);
+    this.doc.end();
+    if (!whole) this.doc.setSelection(out.map(([q]) => q.join(',')));
   }
 
   private clearModel() {
@@ -1170,9 +1210,13 @@ export class App {
     this.vp.frameBox(this.doc.bounds.box() ?? this.doc.grid.bounds());
   }
   toggleOrtho() {
-    this.vp.cam.orthographic = !this.vp.cam.orthographic;
+    this.setOrtho(!this.vp.cam.orthographic);
+  }
+  setOrtho(on: boolean) {
+    this.vp.cam.orthographic = on;
     this.vp.cam.markChanged();
-    this.el.orthoBtn.textContent = this.vp.cam.orthographic ? 'Ortho' : 'Persp';
+    this.el.orthoBtn.classList.toggle('on', on);
+    this.el.perspBtn.classList.toggle('on', !on);
   }
   toggleGrid() {
     this.settings.showGrid = !this.settings.showGrid;
@@ -1189,6 +1233,9 @@ export class App {
     this.vp.cam.preset = this.settings.mousePreset;
     this.vp.cam.invertY = this.settings.invertY;
     this.vp.showGrid = this.settings.showGrid;
+    this.el.gridBtn?.classList.toggle('on', this.settings.showGrid);
+    this.el.perspBtn?.classList.toggle('on', !this.vp.cam.orthographic);
+    this.api.setZoom(this.settings.uiScale);
     this.vp.rebuildGrid();
     if (this.ed) this.ed.xraySelect = this.settings.xraySelect;
   }

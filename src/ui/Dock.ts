@@ -21,7 +21,7 @@ export interface Layout {
   widths: Record<string, number>;
 }
 
-const KEY = 'dockLayout.v2';
+const KEY = 'dockLayout.v3';
 
 export class Dock {
   cols: Record<string, HTMLElement> = {};
