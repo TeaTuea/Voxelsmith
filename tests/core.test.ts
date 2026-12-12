@@ -155,3 +155,19 @@ describe('mesher + export', () => {
     expect(new TextDecoder().decode(ply.subarray(0, 3))).toBe('ply');
   });
 });
+
+describe('glTF validity', () => {
+  it('passes the Khronos validator (texture + vertex colour modes)', async () => {
+    // @ts-expect-error no types shipped
+    const validator = await import('gltf-validator');
+    const g = new VoxelGrid();
+    for (let x = 0; x < 5; x++) for (let y = 0; y < 3; y++) g.set(x, y, x % 2, 1 + x);
+    for (const colors of ['texture', 'vertex'] as const) {
+      for (const up of ['y', 'z'] as const) {
+        const glb = await exportGLB(g, new Palette(), { ...DEFAULT_EXPORT, colors, up });
+        const report = await validator.validateBytes(glb);
+        expect(report.issues.numErrors, JSON.stringify(report.issues.messages.slice(0, 3))).toBe(0);
+      }
+    }
+  });
+});

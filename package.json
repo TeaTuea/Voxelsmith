@@ -14,7 +14,8 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "dist:linux": "npm run build && electron-builder --linux AppImage",
-    "dist:win": "npm run build && electron-builder --win zip"
+    "dist:win": "npm run build && electron-builder --win nsis zip",
+    "dist": "npm run build && electron-builder --linux AppImage --win nsis zip"
   },
   "build": {
     "appId": "app.voxelsmith.editor",
@@ -22,6 +23,7 @@
     "files": [
       "dist/**",
       "dist-electron/**",
+      "build/icon.png",
       "package.json"
     ],
     "directories": {
@@ -39,14 +41,25 @@
     ],
     "linux": {
       "target": "AppImage",
-      "category": "Graphics"
+      "category": "Graphics",
+      "icon": "build/icon.png",
+      "artifactName": "Voxelsmith-${version}-${arch}.AppImage",
+      "syncDesktopName": true
     },
     "win": {
-      "target": "zip"
+      "target": [
+        "nsis",
+        "zip"
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "Voxelsmith-${version}-win-${arch}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "artifactName": "Voxelsmith-Setup-${version}.${ext}"
     }
-  },
-  "dependencies": {
-    "three": "^0.187.0"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
@@ -56,9 +69,15 @@
     "electron": "^45.7.0",
     "electron-builder": "^26.18.0",
     "esbuild": "^0.28.2",
+    "gltf-validator": "^2.0.0-dev.3.10",
     "typescript": "^7.0.2",
     "vite": "^8.4.2",
     "vitest": "^5.1.2",
-    "wait-on": "^9.5.1"
-  }
+    "wait-on": "^9.5.1",
+    "three": "^0.187.0"
+  },
+  "author": {
+    "name": "Voxelsmith"
+  },
+  "desktopName": "voxelsmith.desktop"
 }
