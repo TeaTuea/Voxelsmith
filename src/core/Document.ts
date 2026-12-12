@@ -14,6 +14,8 @@ export class VoxDocument {
   history = new History();
   selection = new Set<string>();
   materials: Material[] = defaultMaterials();
+  /** names for palette rows of 8 (row 0 = colours 1-8), e.g. Teardown materials */
+  paletteNotes: string[] = [];
   render: RenderSettings = { ...DEFAULT_RENDER };
   /** render settings changed since the last save (they're not in the undo history) */
   extraDirty = false;
@@ -137,9 +139,13 @@ export class VoxDocument {
   }
 
   /** Swap/replace whole palette (and optionally remap voxels) as one undo step. */
-  replacePalette(colors: number[], label: string, remap?: Uint8Array) {
+  replacePalette(colors: number[], label: string, remap?: Uint8Array, mats?: Material[], notes?: string[]) {
+    const notesBefore = this.paletteNotes.slice();
+    const notesAfter = notes ? notes.slice() : notesBefore;
     const before = this.palette.colors.slice();
     const after = colors.slice();
+    const matsBefore = this.materials.map((m) => ({ ...m }));
+    const matsAfter = mats ? mats.map((m) => ({ ...m })) : null;
     let edit: VoxelEdit | null = null;
     if (remap) {
       edit = new VoxelEdit(label, this.grid);
@@ -150,10 +156,12 @@ export class VoxDocument {
     const e = edit;
     const cmd = new FnCommand(
       label,
-      () => { this.palette.colors = after.slice(); if (e) e.redo(); this.grid.markAllDirty(); },
-      () => { this.palette.colors = before.slice(); if (e) e.undo(); this.grid.markAllDirty(); },
+      () => { this.paletteNotes = notesAfter.slice(); this.palette.colors = after.slice(); if (matsAfter) { this.materials = matsAfter.map((m) => ({ ...m })); this.emit('materials'); } if (e) e.redo(); this.grid.markAllDirty(); },
+      () => { this.paletteNotes = notesBefore.slice(); this.palette.colors = before.slice(); if (matsAfter) { this.materials = matsBefore.map((m) => ({ ...m })); this.emit('materials'); } if (e) e.undo(); this.grid.markAllDirty(); },
     );
     this.palette.colors = after.slice();
+    this.paletteNotes = notesAfter.slice();
+    if (matsAfter) { this.materials = matsAfter.map((m) => ({ ...m })); this.emit('materials'); }
     this.grid.markAllDirty();
     this.history.push(cmd);
     this.emit('palette');
@@ -226,7 +234,8 @@ export class VoxDocument {
   }
 
   /** Replace everything (used by open/new). */
-  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>) {
+  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[]) {
+    this.paletteNotes = notes ? notes.slice() : [];
     this.materials = materials ? materials.map((m) => ({ ...m })) : defaultMaterials();
     this.render = { ...DEFAULT_RENDER, ...(render ?? {}) };
     this.extraDirty = false;

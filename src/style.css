@@ -314,3 +314,4 @@ body.render-mode .nav-btn, body.render-mode .vbar.top { }
 .tree-row.cur { background: var(--on); color: #fff; }
 .tree-row.drop { outline: 1px solid var(--on); background: var(--btn); }
 .thumb-tip { position: fixed; width: 128px; height: 128px; border-radius: var(--r); border: 1px solid var(--line); background: #222; z-index: 50; pointer-events: none; }
+.active-idx { margin: 3px 0 0; font-size: 11.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; justify-content: center; }

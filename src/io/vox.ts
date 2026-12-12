@@ -53,6 +53,8 @@ export interface VoxReadResult {
   materials: Material[];
   /** Voxelsmith's own settings (VSMX chunk; other apps skip it) */
   extra?: Record<string, unknown>;
+  /** palette row names (8 colours per row, top row first), e.g. Teardown's material rows */
+  notes: string[];
 }
 
 export function readVox(data: Uint8Array): VoxReadResult {
@@ -65,6 +67,8 @@ export function readVox(data: Uint8Array): VoxReadResult {
   let pendingSize: [number, number, number] | null = null;
   const materials = defaultMaterials();
   let extra: Record<string, unknown> | undefined;
+  let imap: Uint8Array | null = null;
+  let rawNotes: string[] = [];
 
   const readChunk = (end: number) => {
     while (r.pos < end && r.left >= 12) {
@@ -92,15 +96,24 @@ export function readVox(data: Uint8Array): VoxReadResult {
           colors.push((R << 16) | (G << 8) | B);
         }
         palette = new Palette(colors);
+      } else if (id === 'IMAP' && contentSize >= 256) {
+        imap = r.bytes(256).slice();
+      } else if (id === 'NOTE') {
+        const n = r.i32();
+        for (let i = 0; i < n && i < 256; i++) rawNotes.push(readString(r));
       } else if (id === 'VSMX') {
         try { extra = JSON.parse(new TextDecoder().decode(r.bytes(contentSize))); } catch { /* ignore */ }
       } else if (id === 'MATL') {
         const mid = r.i32();
         const d = readDict(r);
         if (mid > 0 && mid < 256) {
-          const types: Record<string, MatType> = { _diffuse: 'diffuse', _metal: 'metal', _glass: 'glass', _emit: 'emit', _blend: 'glass', _media: 'diffuse' };
+          const types: Record<string, MatType> = { _diffuse: 'diffuse', _metal: 'metal', _glass: 'glass', _emit: 'emit', _media: 'diffuse' };
           const m = materials[mid];
-          m.type = types[d._type] ?? 'diffuse';
+          let t: MatType = types[d._type] ?? 'diffuse';
+          // "_metal" with no metalness is MagicaVoxel's plastic: render it as plain diffuse
+          if (d._type === '_metal' && !(+(d._metal ?? 0) > 0)) t = 'diffuse';
+          if (d._type === '_blend') t = +(d._trans ?? 0) > 0 ? 'glass' : +(d._metal ?? 0) > 0.5 ? 'metal' : 'diffuse';
+          m.type = t;
           if (d._rough !== undefined) m.rough = Math.max(0, Math.min(1, +d._rough));
           if (d._ior !== undefined) m.ior = 1 + Math.max(0, +d._ior);
           if (d._emit !== undefined) m.emit = Math.max(0, +d._emit * Math.pow(10, +(d._flux ?? 0)) * 2);
@@ -141,8 +154,33 @@ export function readVox(data: Uint8Array): VoxReadResult {
   };
   readChunk(data.length);
 
-  const pal = palette ?? new Palette(defaultVoxPalette());
+  let pal = palette ?? new Palette(defaultVoxPalette());
   const grid = new VoxelGrid();
+  // MagicaVoxel can show colours in a different order than it stores them (IMAP).
+  // Bring everything into display order so our palette looks the same as there.
+  const remap = new Uint8Array(256).map((_, i) => i);
+  if (imap) {
+    const used = new Set<number>();
+    for (let s = 0; s < 255; s++) {
+      const idx = imap[s];
+      if (idx === 0 || used.has(idx)) { imap = null; break; }
+      used.add(idx);
+    }
+  }
+  if (imap) {
+    const colors = [0];
+    const mats = [materials[0]];
+    for (let s = 0; s < 255; s++) {
+      const idx = imap[s];
+      remap[idx] = s + 1;
+      colors.push(pal.get(idx));
+      mats.push(materials[idx]);
+    }
+    pal = new Palette(colors);
+    materials.splice(0, 256, ...mats);
+  }
+  // Magica lists row notes bottom row first
+  const notes = rawNotes.slice().reverse();
 
   const place = (m: Model, rot: number[][], t: number[]) => {
     const px = Math.floor(m.size[0] / 2), py = Math.floor(m.size[1] / 2), pz = Math.floor(m.size[2] / 2);
@@ -155,7 +193,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
       const wy = t[1] + rot[1][0] * lx + rot[1][1] * ly + rot[1][2] * lz;
       const wz = t[2] + rot[2][0] * lx + rot[2][1] * ly + rot[2][2] * lz;
       const [x, y, z] = toOurs(wx, wy, wz);
-      grid.set(x, y, z, c);
+      grid.set(x, y, z, remap[c]);
     }
   };
 
@@ -188,11 +226,11 @@ export function readVox(data: Uint8Array): VoxReadResult {
       for (let i = 0; i < d.length; i += 4) {
         if (!d[i + 3]) continue;
         const [x, y, z] = toOurs(d[i], d[i + 1], d[i + 2]);
-        grid.set(x, y, z, d[i + 3]);
+        grid.set(x, y, z, remap[d[i + 3]]);
       }
     }
   }
-  return { grid, palette: pal, models: models.length, materials, extra };
+  return { grid, palette: pal, models: models.length, materials, extra, notes };
 }
 
 function writeString(w: BinWriter, s: string) {
@@ -218,7 +256,7 @@ function chunk(w: BinWriter, id: string, content: (w: BinWriter) => void) {
 
 export const VOX_TILE = 256;
 
-export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material[], extra?: Record<string, unknown>): Uint8Array {
+export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material[], extra?: Record<string, unknown>, notes?: string[]): Uint8Array {
   // gather voxels in vox space, bucketed into 256³ tiles
   const tiles = new Map<string, { origin: [number, number, number]; vox: number[]; min: number[]; max: number[] }>();
   let gmin = [Infinity, Infinity, Infinity];
@@ -304,6 +342,10 @@ export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material
       if (m.type === 'emit') { d._emit = String(Math.min(1, m.emit / 2)); d._flux = m.emit > 2 ? String(Math.ceil(Math.log10(m.emit / 2))) : '0'; }
       chunk(w, 'MATL', (w) => { w.i32(i); writeDict(w, d); });
     }
+  }
+  if (notes && notes.some((n) => n)) {
+    const rows = Array.from({ length: 32 }, (_, i) => notes[i] ?? '').reverse();
+    chunk(w, 'NOTE', (w) => { w.i32(rows.length); for (const n of rows) writeString(w, n); });
   }
   if (extra) chunk(w, 'VSMX', (w) => w.bytes(new TextEncoder().encode(JSON.stringify(extra))));
   w.setI32(childAt, w.pos - childStart);

@@ -212,8 +212,6 @@ export class App {
     const D = this.dock;
     // ---- palette
     this.el.palGrid = h('div', { class: 'pal-grid', role: 'listbox', 'aria-label': 'Palette' });
-    // slot 0 means "empty"; showing it keeps the 8-wide rows aligned
-    this.el.palGrid.append(h('div', { class: 'sw empty', title: 'Empty' }));
     for (let i = 1; i < 256; i++) {
       const sw = h('button', { class: 'sw', 'data-i': i, draggable: true, title: '' });
       sw.addEventListener('click', () => this.ed.setColor(i));
@@ -229,17 +227,18 @@ export class App {
       });
       this.el.palGrid.append(sw);
     }
-    this.el.activeIdx = h('span', { class: 'active-idx' });
+    // index 0 is "empty"; like MagicaVoxel it sits last so rows are 1-8, 9-16…
+    this.el.palGrid.append(h('div', { class: 'sw empty', title: 'Empty' }));
+    this.el.activeIdx = h('div', { class: 'active-idx' });
     const ib = (ico: string, title: string, fn: (e: MouseEvent) => void) => h('button', { class: 'ibtn', title, onclick: fn }, icon(ico));
     D.add({
       id: 'palette', title: 'Palette', grow: true,
-      body: h('div', { class: 'pal' }, this.el.palGrid,
+      body: h('div', { class: 'pal' }, this.el.palGrid, this.el.activeIdx,
         h('div', { class: 'pal-tools' },
           ib(ICONS.open, 'Import palette (PNG, GPL, HEX, ASE, JSON, TXT, .vox)', () => this.importPaletteDialog()),
           ib(ICONS.save, 'Export palette (PNG, GPL, HEX, ASE, JSON, TXT)', () => this.exportPaletteDialog()),
           ib(ICONS.swatches, 'Presets', (e) => this.presetMenu(e)),
           ib(ICONS.more, 'More', (e) => this.paletteMenu(e)),
-          this.el.activeIdx,
         )),
     });
 
@@ -769,11 +768,12 @@ export class App {
     const q = this.refreshQueued;
     this.refreshQueued = new Set();
     if (q.has('palette')) { this.vp.updatePalette(); this.doc.grid.markAllDirty(); this.renderPalette(); }
+    if (q.has('materials') && !q.has('palette')) this.renderPalette();
     if (q.has('voxels') || q.has('bounds') || q.has('history')) { this.vp.updateBounds(); this.renderSize(); }
     if (q.has('voxels') || q.has('selection')) this.vp.updateSelection();
     if (q.has('history')) { this.renderHistory(); this.renderTitle(); }
     if (q.has('file')) this.renderTitle();
-    if (q.has('editor') || q.has('palette') || q.has('selection')) this.renderEditorState();
+    if (q.has('editor') || q.has('palette') || q.has('selection') || q.has('materials')) this.renderEditorState();
     if (q.has('editor') || q.has('voxels')) this.renderStatus();
     if (q.has('editor') || q.has('materials') || q.has('render') || q.has('palette') || q.has('file')) this.renderRenderPanels();
     if (this.mode === 'render' && (q.has('voxels') || q.has('palette') || q.has('materials') || q.has('render') || q.has('file'))) this.syncTracer();
@@ -786,10 +786,9 @@ export class App {
   private renderEditorState() {
     for (const s of this.syncers) s();
     const sw = this.el.palGrid.children;
-    for (let i = 1; i < 256; i++) (sw[i] as HTMLElement).classList.toggle('on', i === this.ed.color);
+    for (let i = 1; i < 256; i++) (sw[i - 1] as HTMLElement).classList.toggle('on', i === this.ed.color);
     const c = this.doc.palette.get(this.ed.color);
-    this.el.activeIdx.innerHTML = '';
-    this.el.activeIdx.append(`#${this.ed.color}`); this.el.activeIdx.title = toHex(c);
+    this.el.activeIdx.textContent = this.colorLabel(this.ed.color);
     this.picker.set(c);
     const n = this.doc.selectedCoords().length;
     this.el.selInfo.textContent = n ? `${n.toLocaleString()} selected` : '';
@@ -818,10 +817,10 @@ export class App {
   private renderPalette() {
     const sw = this.el.palGrid.children;
     for (let i = 1; i < 256; i++) {
-      const el = sw[i] as HTMLElement;
+      const el = sw[i - 1] as HTMLElement;
       const c = this.doc.palette.get(i);
       el.style.background = toHex(c);
-      el.title = `#${i}  ${toHex(c)}`;
+      el.title = this.colorLabel(i);
       el.classList.toggle('light', luminance(c) > 150);
     }
   }
@@ -977,12 +976,19 @@ export class App {
     ], x, y);
   }
 
+  /** "#1 #a1b2c3 (Glass)": palette row name (Teardown material) or render material */
+  colorLabel(i: number) {
+    const note = this.doc.paletteNotes[Math.floor((i - 1) / 8)];
+    const mat = note && note !== 'reserved' ? note : note === 'reserved' ? 'reserved' : this.doc.materials[i].type;
+    return `#${i} ${toHex(this.doc.palette.get(i))} (${mat.replace(/\b\w/g, (m) => m.toUpperCase())})`;
+  }
+
   private async presetMenu(e: MouseEvent) {
     const x = e.clientX, y = e.clientY;
     const dir = await this.api.palettesDir();
     const [files, td] = await Promise.all([this.api.listPalettes(dir), this.api.teardownPalette()]);
     showMenu([
-      ...PALETTE_PRESETS.map((p) => ({ label: p.name, action: () => this.doc.replacePalette(p.colors(), `Palette: ${p.name}`) })),
+      ...PALETTE_PRESETS.map((p) => ({ label: p.name, action: () => this.doc.replacePalette(p.colors(), `Palette: ${p.name}`, undefined, defaultMaterials(), []) })),
       ...(td ? [{ label: 'Teardown', action: () => this.loadPaletteFile(td, 'Teardown.vox') }] : []),
       ...(files.length ? ['sep' as const, ...files.map((f) => ({ label: f.replace(/\.[^.]+$/, ''), action: () => this.loadPaletteFile(`${dir}/${f}`, f) }))] : []),
       'sep',
@@ -995,11 +1001,13 @@ export class App {
       const data = (await this.api.readFile(path)).data;
       const fmt = detectFormat(name);
       if (!fmt) throw new Error('Unknown palette format');
-      const colors = fmt === 'vox' ? readVox(data).palette.colors.slice(1) : await importPalette(data, fmt);
+      const vox = fmt === 'vox' ? readVox(data) : null;
+      const colors = vox ? vox.palette.colors.slice(1) : await importPalette(data, fmt as PaletteFormat);
       if (!colors.length) throw new Error('No colours found');
       const next = this.doc.palette.colors.slice();
       colors.slice(0, 255).forEach((c, i) => (next[i + 1] = c));
-      this.doc.replacePalette(next, `Palette: ${name.replace(/\.[^.]+$/, '')}`);
+      // .vox palettes carry materials too (glass, metal, light…)
+      this.doc.replacePalette(next, `Palette: ${name.replace(/\.[^.]+$/, '')}`, undefined, vox?.materials ?? defaultMaterials(), vox?.notes ?? []);
     } catch (err) {
       this.error('Could not load palette', err);
     }
@@ -1431,23 +1439,25 @@ export class App {
 
   private async loadData(path: string, name: string, data: Uint8Array) {
     try {
-      let grid: VoxelGrid, palette: Palette, bounds, mats: Material[] | undefined, render: Partial<RenderSettings> | undefined;
+      let grid: VoxelGrid, palette: Palette, bounds, mats: Material[] | undefined, render: Partial<RenderSettings> | undefined, notes: string[] | undefined;
       if (isProject(data)) {
         const p = await readProject(data);
         ({ grid, palette, bounds } = p);
         mats = materialsFrom(p.extra);
         render = p.extra?.render as Partial<RenderSettings> | undefined;
+        notes = p.extra?.notes as string[] | undefined;
         this.doc.savePath = path;
       } else if (/\.vox$/i.test(name)) {
         const r = readVox(data);
         ({ grid, palette } = r);
         mats = r.materials;
+        notes = r.notes;
         bounds = r.extra?.bounds as typeof bounds;
         render = r.extra?.render as Partial<RenderSettings> | undefined;
         this.doc.savePath = path;
         if (r.models > 1) toast(`Merged ${r.models} models`);
       } else throw new Error('Unsupported file type');
-      this.doc.load(grid, palette, bounds, mats, render);
+      this.doc.load(grid, palette, bounds, mats, render, notes);
       this.doc.filePath = path;
       this.ed.cancelOp();
       await this.api.addRecent(path);
@@ -1462,7 +1472,7 @@ export class App {
   }
 
   private projectBytes(withThumb = false) {
-    const extra: Record<string, unknown> = { materials: materialsTo(this.doc.materials), render: this.doc.render };
+    const extra: Record<string, unknown> = { materials: materialsTo(this.doc.materials), render: this.doc.render, notes: this.doc.paletteNotes };
     if (withThumb) extra.thumb = this.thumbnail();
     return writeProject({ grid: this.doc.grid, palette: this.doc.palette, bounds: this.doc.bounds.state(), extra });
   }
@@ -1491,7 +1501,7 @@ export class App {
   private async writeProjectTo(p: string) {
     try {
       const bytes = /\.vox$/i.test(p)
-        ? writeVox(this.doc.grid, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render })
+        ? writeVox(this.doc.grid, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render }, this.doc.paletteNotes)
         : await this.projectBytes(true);
       await this.api.writeFile(p, bytes, true);
       this.doc.savePath = p;
@@ -1536,7 +1546,7 @@ export class App {
     const p = await this.api.saveDialog(`${stem}.vox`, [{ name: 'VOX model', extensions: ['vox'] }], 'Export .vox');
     if (!p) return;
     try {
-      await this.api.writeFile(p, writeVox(this.doc.grid, this.doc.palette, this.doc.materials));
+      await this.api.writeFile(p, writeVox(this.doc.grid, this.doc.palette, this.doc.materials, undefined, this.doc.paletteNotes));
       const d = this.doc.bounds.dims();
       toast(d.some((v) => v > 256) ? 'Exported (split into 256³ parts)' : 'Exported');
     } catch (err) {

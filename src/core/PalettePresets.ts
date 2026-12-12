@@ -2,10 +2,12 @@ import { defaultPalette, hsvToRgb, padPalette } from './Palette';
 
 /** Built-in palettes (all original). Each returns 256 entries, index 0 = empty. */
 
-function ramps(hues: number[], shades: number, sat: (t: number) => number, val: (t: number) => number, greys = 15): number[] {
+function ramps(hues: number[], shades: number, sat: (t: number) => number, val: (t: number) => number): number[] {
+  const g = (t: number) => { const v = Math.round(t * 255); return (v << 16) | (v << 8) | v; };
   const out = [0];
-  for (let i = 0; i < greys; i++) { const v = Math.round((i / (greys - 1)) * 255); out.push((v << 16) | (v << 8) | v); }
+  for (let i = 0; i < 8; i++) out.push(g(i / 7));
   for (const h of hues) for (let j = 0; j < shades; j++) { const t = j / (shades - 1); out.push(hsvToRgb(h, sat(t), val(t))); }
+  for (let i = 0; out.length < 256; i++) out.push(g((i + 0.5) / 7));
   return padPalette(out);
 }
 

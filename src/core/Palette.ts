@@ -76,16 +76,14 @@ export function luminance(c: number) {
 }
 
 /**
- * The built-in palette, laid out for an 8-wide grid (slot 0 is "empty"):
- * rows 0-1 are 15 greys, then 15 hues get two rows each, dark to light.
- * Dark shades lean cooler and light shades warmer, which reads more natural.
+ * The built-in palette, laid out for an 8-wide grid with rows 1-8, 9-16, …
+ * Row 1 is greys, then 15 hues get two rows each (dark to light),
+ * and the last row is 7 more greys (index 0, "empty", fills its last cell).
  */
 export function defaultPalette(): number[] {
+  const grey = (t: number) => { const v = Math.round(Math.pow(t, 1.1) * 255); return (v << 16) | (v << 8) | v; };
   const out = [0x000000];
-  for (let i = 0; i < 15; i++) {
-    const v = Math.round(Math.pow(i / 14, 1.1) * 255);
-    out.push((v << 16) | (v << 8) | v);
-  }
+  for (let i = 0; i < 8; i++) out.push(grey(i / 7));
   const hues = [0, 18, 32, 45, 58, 80, 110, 145, 170, 190, 210, 230, 260, 285, 320];
   for (const h of hues) {
     for (let j = 0; j < 16; j++) {
@@ -97,5 +95,6 @@ export function defaultPalette(): number[] {
       out.push(hsvToRgb(hh, s, Math.min(1, v)));
     }
   }
+  for (let i = 0; i < 7; i++) out.push(grey((i + 0.5) / 7));
   return padPalette(out);
 }
