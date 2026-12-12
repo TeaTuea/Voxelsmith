@@ -27,10 +27,17 @@ export class Viewport {
   renderer: THREE.WebGLRenderer;
   scene = new THREE.Scene();
   cam: OrbitCamera;
-  private chunkMeshes = new Map<string, THREE.Mesh[]>();
+  /** object id -> chunk key -> meshes */
+  private objMeshes = new Map<number, Map<string, THREE.Mesh[]>>();
+  private objVisible = new Map<number, boolean>();
+  /** objects other than the one being edited are drawn slightly faded */
+  private otherMat = new THREE.MeshLambertMaterial({ vertexColors: true, color: 0xa8a8a8 });
+  private activeId = -1;
   private glassMat = new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.35, depthWrite: false });
   /** colours using the glass material: drawn see-through */
   private glassOnly: Uint8Array | null = null;
+  /** draw glass colours see-through (off: everything opaque) */
+  seeThroughGlass = false;
   private opaqueRemap: Uint8Array | null = null;
   private material = new THREE.MeshLambertMaterial({ vertexColors: true });
   private linearPalette = new Float32Array(256 * 3);
@@ -160,7 +167,7 @@ export class Viewport {
   updateGlass(): boolean {
     const flags = new Uint8Array(256);
     let any = false;
-    this.doc.materials.forEach((m, i) => { if (i > 0 && m.type === 'glass') { flags[i] = 1; any = true; } });
+    if (this.seeThroughGlass) this.doc.materials.forEach((m, i) => { if (i > 0 && m.type === 'glass') { flags[i] = 1; any = true; } });
     const prev = this.glassOnly;
     const same = prev ? any && prev.every((v, i) => v === flags[i]) : !any;
     if (same) return false;
@@ -182,31 +189,47 @@ export class Viewport {
     }
   }
 
-  /** Rebuild meshes for chunks that changed. */
+  /** Rebuild meshes for chunks that changed, for every object. */
   syncMeshes() {
-    const grid = this.doc.grid;
-    if (grid.dirty.size === 0) return;
-    for (const key of grid.dirty) {
-      for (const old of this.chunkMeshes.get(key) ?? []) {
-        old.geometry.dispose();
-        this.scene.remove(old);
+    let changed = false;
+    const objs = this.doc.objects;
+    const act = this.doc.activeObject;
+    const live = new Set(objs.map((o) => o.id));
+    // objects that were removed
+    for (const [id, m] of this.objMeshes) if (!live.has(id)) { this.dropMeshes(m); this.objMeshes.delete(id); changed = true; }
+    // active object changed: everything restyles
+    if (act && act.id !== this.activeId) { this.activeId = act.id; for (const o of objs) o.grid.markAllDirty(); }
+    for (const o of objs) {
+      let meshes = this.objMeshes.get(o.id);
+      if (!meshes) { meshes = new Map(); this.objMeshes.set(o.id, meshes); o.grid.markAllDirty(); }
+      if (this.objVisible.get(o.id) !== o.visible) { this.objVisible.set(o.id, o.visible); o.grid.markAllDirty(); }
+      const grid = o.grid;
+      if (grid.dirty.size === 0) continue;
+      changed = true;
+      const mat = o === act || objs.length === 1 ? this.material : this.otherMat;
+      for (const key of grid.dirty) {
+        for (const old of meshes.get(key) ?? []) { old.geometry.dispose(); this.scene.remove(old); }
+        meshes.delete(key);
+        const c = grid.chunks.get(key);
+        if (!c || !o.visible) continue;
+        const list: THREE.Mesh[] = [];
+        const a = buildChunkArrays(grid, c, this.linearPalette, this.opaqueRemap ? { remap: this.opaqueRemap } : undefined);
+        if (a.indices.length) list.push(new THREE.Mesh(arraysToGeometry(a), mat));
+        if (this.glassOnly) {
+          const g = buildChunkArrays(grid, c, this.linearPalette, { only: this.glassOnly }, false);
+          if (g.indices.length) { const m = new THREE.Mesh(arraysToGeometry(g), this.glassMat); m.renderOrder = 1; list.push(m); }
+        }
+        if (!list.length) continue;
+        for (const m of list) this.scene.add(m);
+        meshes.set(key, list);
       }
-      this.chunkMeshes.delete(key);
-      const c = grid.chunks.get(key);
-      if (!c) continue;
-      const meshes: THREE.Mesh[] = [];
-      const a = buildChunkArrays(grid, c, this.linearPalette, this.opaqueRemap ? { remap: this.opaqueRemap } : undefined);
-      if (a.indices.length) meshes.push(new THREE.Mesh(arraysToGeometry(a), this.material));
-      if (this.glassOnly) {
-        const g = buildChunkArrays(grid, c, this.linearPalette, { only: this.glassOnly }, false);
-        if (g.indices.length) { const m = new THREE.Mesh(arraysToGeometry(g), this.glassMat); m.renderOrder = 1; meshes.push(m); }
-      }
-      if (!meshes.length) continue;
-      for (const m of meshes) this.scene.add(m);
-      this.chunkMeshes.set(key, meshes);
+      grid.dirty.clear();
     }
-    grid.dirty.clear();
-    this.requestRender();
+    if (changed) this.requestRender();
+  }
+  private dropMeshes(m: Map<string, THREE.Mesh[]>) {
+    for (const list of m.values()) for (const x of list) { x.geometry.dispose(); this.scene.remove(x); }
+    m.clear();
   }
 
   /** Ground grid sized around the model. */

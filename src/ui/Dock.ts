@@ -131,7 +131,10 @@ export class Dock {
     for (const [id, p] of this.panels) {
       if (seen.has(id)) continue;
       const name = Object.keys(this.defaults.cols).find((n) => this.defaults.cols[n].includes(id)) ?? Object.keys(this.cols)[0];
-      this.cols[name].append(p);
+      // keep the default order: go in front of the next default panel already in that column
+      const order = this.defaults.cols[name] ?? [];
+      const next = order.slice(order.indexOf(id) + 1).map((n) => this.panels.get(n)).find((q) => q && q.parentElement === this.cols[name]);
+      if (next) this.cols[name].insertBefore(p, next); else this.cols[name].append(p);
     }
     for (const [id, p] of this.panels) p.classList.toggle('collapsed', this.layout.collapsed.includes(id));
   }

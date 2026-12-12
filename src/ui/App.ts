@@ -7,7 +7,7 @@ import { DEFAULT_MATERIAL, defaultMaterials, sameMaterial, type Material, type M
 import { DEFAULT_EXPORT, exportGLB, exportOBJ, exportPLY, type MeshExportOptions } from '../io/mesh-export';
 import { isProject, readProject, writeProject } from '../io/native';
 import { detectFormat, exportPalette, importPalette, PALETTE_FORMATS, type PaletteFormat } from '../io/palette-io';
-import { readVox, writeVox } from '../io/vox';
+import { readVox, writeVox, writeVoxScene, type VoxObject } from '../io/vox';
 import type { MousePreset } from '../render/OrbitCamera';
 import { Viewport } from '../render/Viewport';
 import { PathTracer } from '../render/PathTracer';
@@ -31,8 +31,9 @@ interface Settings {
   invertY: boolean;
   uiScale: number;
   keys: KeyOverrides;
+  seeThroughGlass: boolean;
 }
-const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, keys: {}, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
+const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, keys: {}, seeThroughGlass: false, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
 
 const MODEL_FILTERS = [
   { name: 'Voxel models', extensions: ['vox', 'vsmith'] },
@@ -60,7 +61,7 @@ export class App {
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
   dock = new Dock({
-    cols: { pal: ['palette', 'colour'], tools: ['tools', 'material'], edit: ['edit', 'light', 'output'], right: ['projects', 'history'] },
+    cols: { pal: ['palette', 'colour'], tools: ['tools', 'material'], edit: ['edit', 'light', 'output'], right: ['projects', 'objects', 'history'] },
     collapsed: [],
     widths: { pal: 196, tools: 128, edit: 150, right: 210 },
   });
@@ -352,6 +353,17 @@ export class App {
       ),
     });
 
+    // ---- objects (parts of the model, each edited on its own)
+    this.el.objList = h('div', { class: 'obj-list', role: 'list' });
+    D.add({
+      id: 'objects', title: 'Objects', mode: 'model', body: this.el.objList,
+      actions: [
+        h('button', { class: 'icon-btn', title: 'New object', onclick: () => this.doc.addObject() }, icon(ICONS.add)),
+        h('button', { class: 'icon-btn', title: 'Duplicate object', onclick: () => this.doc.duplicateObject() }, icon(ICONS.dup)),
+        h('button', { class: 'icon-btn', title: 'Delete object', onclick: () => this.doc.deleteObject() }, icon(ICONS.trash)),
+      ],
+    });
+
     // ---- history
     this.el.history = h('div', { class: 'history', role: 'list' });
     D.add({ id: 'history', title: 'History', grow: true, body: this.el.history });
@@ -410,7 +422,7 @@ export class App {
   private syncTracer() {
     const pt = this.pt;
     if (!pt) return;
-    if (this.ptVoxDirty) { pt.setVoxels(this.doc.grid); this.ptVoxDirty = false; if (pt.error) toast(pt.error); }
+    if (this.ptVoxDirty) { pt.setVoxels(this.doc.merged()); this.ptVoxDirty = false; if (pt.error) toast(pt.error); }
     if (this.ptPalDirty) { pt.setPalette(this.doc.palette, this.doc.materials); this.ptPalDirty = false; }
     pt.camera = this.vp.cam.camera;
     pt.settings = this.doc.render;
@@ -746,12 +758,12 @@ export class App {
 
   /** Small square picture of the model for the projects list. */
   private thumbnail(): string | null {
-    if (!this.doc.grid.count) return null;
+    if (!this.doc.totalCount) return null;
     const cam = this.vp.cam;
     const saved = { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist, t: cam.target.clone(), o: cam.orthographic };
     try {
       cam.yaw = Math.PI / 4; cam.pitch = 0.55; cam.orthographic = false;
-      this.vp.frameBox(this.doc.grid.bounds());
+      this.vp.frameBox(this.doc.merged().bounds());
       cam.finishAnimation();
       this.vp.setHelpersVisible(false);
       this.vp.setSelectionVisible(false);
@@ -792,12 +804,14 @@ export class App {
   private flush() {
     const q = this.refreshQueued;
     this.refreshQueued = new Set();
-    if (q.has('palette')) { this.vp.updatePalette(); this.doc.grid.markAllDirty(); this.renderPalette(); }
+    if (q.has('palette')) { this.vp.updatePalette(); this.doc.markAllDirty(); this.renderPalette(); }
     if (q.has('materials') && !q.has('palette')) this.renderPalette();
-    if ((q.has('materials') || q.has('file') || q.has('palette')) && this.vp.updateGlass()) this.doc.grid.markAllDirty();
+    if ((q.has('materials') || q.has('file') || q.has('palette')) && this.vp.updateGlass()) this.doc.markAllDirty();
     if (q.has('voxels') || q.has('bounds') || q.has('history')) { this.vp.updateBounds(); this.renderSize(); }
     if (q.has('voxels') || q.has('selection')) this.vp.updateSelection();
     if (q.has('history')) { this.renderHistory(); this.renderTitle(); }
+    if (q.has('objects') || q.has('file') || q.has('voxels')) this.renderObjects();
+    if (q.has('objects')) { this.ptVoxDirty = true; this.renderStatus(); this.vp.updateBounds(); this.renderSize(); this.vp.updateSelection(); if (this.mode === 'render') this.syncTracer(); }
     if (q.has('file')) this.renderTitle();
     if (q.has('editor') || q.has('palette') || q.has('selection') || q.has('materials')) this.renderEditorState();
     if (q.has('editor') || q.has('voxels')) this.renderStatus();
@@ -805,8 +819,61 @@ export class App {
     if (this.mode === 'render' && (q.has('voxels') || q.has('palette') || q.has('materials') || q.has('render') || q.has('file'))) this.syncTracer();
   }
 
+  private renderObjects() {
+    const list = this.el.objList;
+    if (!list) return;
+    const objs = this.doc.objects, act = this.doc.active;
+    list.replaceChildren(...objs.map((o, i) => {
+      const eye = h('button', { class: 'obj-eye' + (o.visible ? '' : ' off'), title: o.visible ? 'Hide' : 'Show', onclick: (e: Event) => { e.stopPropagation(); this.doc.setVisible(i, !o.visible); } }, o.visible ? '●' : '○');
+      const row = h('div', {
+        class: 'obj-row' + (i === act ? ' on' : ''), role: 'listitem', tabindex: '0',
+        title: `${o.grid.count.toLocaleString()} voxels · double-click to rename`,
+        onclick: () => this.doc.setActive(i),
+        ondblclick: () => this.renameObjectPrompt(i),
+        oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.doc.setActive(i); this.objectMenu(e, i); },
+        onkeydown: (e: KeyboardEvent) => { if (e.key === 'F2') { e.preventDefault(); this.renameObjectPrompt(i); } else if (e.key === 'Delete') { e.preventDefault(); e.stopPropagation(); this.doc.deleteObject(i); } },
+      }, eye, h('span', { class: 'obj-name' }, o.name || (objs.length > 1 ? `obj ${i + 1}` : 'Model')), h('span', { class: 'obj-count' }, o.grid.count.toLocaleString()));
+      return row;
+    }));
+  }
+
+  private async renameObjectPrompt(i: number) {
+    const o = this.doc.objects[i];
+    if (!o) return;
+    const n = await promptText('Rename object', o.name, 'Rename');
+    if (n !== null) this.doc.renameObject(i, n.trim());
+  }
+
+  private objectMenu(e: MouseEvent, i: number) {
+    const n = this.doc.objects.length;
+    showMenu([
+      { label: 'Rename…', shortcut: 'F2', action: () => this.renameObjectPrompt(i) },
+      { label: 'Duplicate', action: () => this.doc.duplicateObject(i) },
+      { label: 'Delete', shortcut: 'Del', action: () => this.doc.deleteObject(i) },
+      'sep',
+      { label: 'Move up', enabled: () => i > 0, action: () => this.doc.moveObject(i, i - 1) },
+      { label: 'Move down', enabled: () => i < n - 1, action: () => this.doc.moveObject(i, i + 1) },
+      'sep',
+      { label: 'New object', action: () => this.doc.addObject() },
+      { label: 'Selection to new object', enabled: () => this.doc.selection.size > 0, action: () => this.selectionToObject() },
+      { label: 'Merge all objects', enabled: () => n > 1, action: () => this.doc.mergeObjects() },
+    ], e.clientX, e.clientY);
+  }
+
+  /** Cut the selected voxels out of the current object into a new one. */
+  private selectionToObject() {
+    const coords = this.doc.selectedCoords();
+    if (!coords.length) return;
+    const g = new VoxelGrid();
+    for (const [x, y, z] of coords) g.set(x, y, z, this.doc.grid.get(x, y, z));
+    this.doc.begin('Cut to object');
+    for (const [x, y, z] of coords) this.doc.set(x, y, z, 0, true);
+    this.doc.end();
+    this.doc.addObject(undefined, g);
+  }
+
   private refreshAll() {
-    for (const k of ['palette', 'voxels', 'bounds', 'history', 'selection', 'file', 'editor']) this.queue(k);
+    for (const k of ['palette', 'voxels', 'bounds', 'history', 'selection', 'file', 'editor', 'objects']) this.queue(k);
   }
 
   private renderEditorState() {
@@ -902,7 +969,9 @@ export class App {
     if (hv && hv.voxel) this.el.hoverInfo.textContent = `x ${hv.pos[0]}  y ${hv.pos[1]}  z ${hv.pos[2]}  ·  colour #${hv.voxel}`;
     else if (hv) this.el.hoverInfo.textContent = `x ${hv.place[0]}  y ${hv.place[1]}  z ${hv.place[2]}`;
     else this.el.hoverInfo.textContent = '';
-    this.el.count.textContent = `${this.doc.grid.count.toLocaleString()} voxels`;
+    this.el.count.textContent = this.doc.objects.length > 1
+      ? `${this.doc.grid.count.toLocaleString()} of ${this.doc.totalCount.toLocaleString()} voxels`
+      : `${this.doc.grid.count.toLocaleString()} voxels`;
   }
 
   private docName() {
@@ -975,6 +1044,7 @@ export class App {
       'sep',
       { label: 'Invert up/down orbit', checked: () => this.settings.invertY, action: () => { this.settings.invertY = !this.settings.invertY; this.saveSettings(); } },
       { label: 'Reset panel layout', action: () => this.dock.reset() },
+      { label: 'See-through glass', checked: () => this.settings.seeThroughGlass, action: () => { this.settings.seeThroughGlass = !this.settings.seeThroughGlass; this.saveSettings(); } },
       { label: 'Show grid', shortcut: this.keymap.label('grid'), checked: () => this.settings.showGrid, action: () => this.toggleGrid() },
       { label: 'Full screen', shortcut: this.keymap.label('fullscreen'), action: () => this.api.toggleFullscreen() },
     ];
@@ -1004,7 +1074,8 @@ export class App {
 
   /** "#1 #a1b2c3 (Glass)": palette row name (Teardown material) or render material */
   colorLabel(i: number) {
-    const note = this.doc.paletteNotes[Math.floor((i - 1) / 8)];
+    const raw = this.doc.paletteNotes[Math.floor((i - 1) / 8)];
+    const note = raw && raw.toUpperCase() !== 'NOTE' ? raw : '';
     const mat = note && note !== 'reserved' ? note : note === 'reserved' ? 'reserved' : this.doc.materials[i].type;
     return `#${i} ${toHex(this.doc.palette.get(i))} (${mat.replace(/\b\w/g, (m) => m.toUpperCase())})`;
   }
@@ -1429,7 +1500,7 @@ export class App {
       if (r === 0) {
         try {
           const p = await readProject(as.data);
-          this.doc.load(p.grid, p.palette, p.bounds, materialsFrom(p.extra), p.extra?.render as Partial<RenderSettings> | undefined);
+          this.doc.load(p.grid, p.palette, p.bounds, materialsFrom(p.extra), p.extra?.render as Partial<RenderSettings> | undefined, p.extra?.notes as string[] | undefined, objectsFrom(p.extra));
           this.doc.filePath = as.meta.path ?? null;
           this.doc.savePath = as.meta.path && /\.vsmith$/i.test(as.meta.path) ? as.meta.path : null;
           // recovered state is not saved yet
@@ -1467,7 +1538,7 @@ export class App {
 
   /** An empty, never-saved model has nothing worth keeping. */
   private needsSave() {
-    return this.doc.dirty && !(!this.doc.filePath && this.doc.grid.count === 0);
+    return this.doc.dirty && !(!this.doc.filePath && this.doc.totalCount === 0);
   }
 
   private async requestClose() {
@@ -1506,24 +1577,25 @@ export class App {
   private async loadData(path: string, name: string, data: Uint8Array) {
     try {
       let grid: VoxelGrid, palette: Palette, bounds, mats: Material[] | undefined, render: Partial<RenderSettings> | undefined, notes: string[] | undefined;
+      let objects: VoxObject[] | undefined;
       if (isProject(data)) {
         const p = await readProject(data);
         ({ grid, palette, bounds } = p);
+        objects = objectsFrom(p.extra);
         mats = materialsFrom(p.extra);
         render = p.extra?.render as Partial<RenderSettings> | undefined;
         notes = p.extra?.notes as string[] | undefined;
         this.doc.savePath = path;
       } else if (/\.vox$/i.test(name)) {
         const r = readVox(data);
-        ({ grid, palette } = r);
+        ({ grid, palette, objects } = r);
         mats = r.materials;
         notes = r.notes;
         bounds = r.extra?.bounds as typeof bounds;
         render = r.extra?.render as Partial<RenderSettings> | undefined;
         this.doc.savePath = path;
-        if (r.models > 1) toast(`Merged ${r.models} models`);
       } else throw new Error('Unsupported file type');
-      this.doc.load(grid, palette, bounds, mats, render, notes);
+      this.doc.load(grid, palette, bounds, mats, render, notes, objects);
       this.doc.filePath = path;
       this.ed.cancelOp();
       await this.api.addRecent(path);
@@ -1539,8 +1611,9 @@ export class App {
 
   private projectBytes(withThumb = false) {
     const extra: Record<string, unknown> = { materials: materialsTo(this.doc.materials), render: this.doc.render, notes: this.doc.paletteNotes };
+    if (this.doc.objects.length > 1) extra.objects = this.doc.objects.map((o) => ({ name: o.name, visible: o.visible, d: packGrid(o.grid) }));
     if (withThumb) extra.thumb = this.thumbnail();
-    return writeProject({ grid: this.doc.grid, palette: this.doc.palette, bounds: this.doc.bounds.state(), extra });
+    return writeProject({ grid: this.doc.merged(true), palette: this.doc.palette, bounds: this.doc.bounds.state(), extra });
   }
 
   async save(): Promise<boolean> {
@@ -1567,7 +1640,7 @@ export class App {
   private async writeProjectTo(p: string) {
     try {
       const bytes = /\.vox$/i.test(p)
-        ? writeVox(this.doc.grid, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render }, this.doc.paletteNotes)
+        ? writeVoxScene(this.doc.objects, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render }, this.doc.paletteNotes)
         : await this.projectBytes(true);
       await this.api.writeFile(p, bytes, true);
       this.doc.savePath = p;
@@ -1681,12 +1754,12 @@ export class App {
         const bin = Uint8Array.from(atob(url.split(',')[1]), (c) => c.charCodeAt(0));
         await this.api.writeFile(p, bin);
       } else if (res.fmt === 'glb') {
-        await this.api.writeFile(p, await exportGLB(this.doc.grid, this.doc.palette, res));
+        await this.api.writeFile(p, await exportGLB(this.doc.merged(), this.doc.palette, res));
       } else if (res.fmt === 'ply') {
-        await this.api.writeFile(p, exportPLY(this.doc.grid, this.doc.palette, res));
+        await this.api.writeFile(p, exportPLY(this.doc.merged(), this.doc.palette, res));
       } else {
         const info = await this.api.pathInfo(p);
-        await this.api.writeSiblings(p, await exportOBJ(this.doc.grid, this.doc.palette, res, info.stem));
+        await this.api.writeSiblings(p, await exportOBJ(this.doc.merged(), this.doc.palette, res, info.stem));
       }
       toast('Exported');
     } catch (err) {
@@ -1841,6 +1914,8 @@ export class App {
     this.api.setZoom(this.settings.uiScale);
     this.vp.rebuildGrid();
     if (this.ed) this.ed.xraySelect = this.settings.xraySelect;
+    this.vp.seeThroughGlass = this.settings.seeThroughGlass;
+    if (this.vp.updateGlass()) this.doc.markAllDirty();
   }
 
   // ================================================================ keyboard
@@ -1948,4 +2023,26 @@ function materialsFrom(extra?: Record<string, unknown>): Material[] | undefined 
   const m = defaultMaterials();
   for (const [k, v] of Object.entries(raw)) if (+k > 0 && +k < 256) m[+k] = { ...DEFAULT_MATERIAL, ...v };
   return m;
+}
+
+/** Object voxels as base64 of [x,y,z,colour] int32s (for the native format's extra data). */
+function packGrid(g: VoxelGrid): string {
+  const a = new Int32Array(g.count * 4);
+  let i = 0;
+  g.forEach((x, y, z, v) => { a[i++] = x; a[i++] = y; a[i++] = z; a[i++] = v; });
+  const b = new Uint8Array(a.buffer);
+  let s = '';
+  for (let k = 0; k < b.length; k += 0x8000) s += String.fromCharCode(...b.subarray(k, k + 0x8000));
+  return btoa(s);
+}
+function objectsFrom(extra?: Record<string, unknown>): VoxObject[] | undefined {
+  const raw = extra?.objects as { name: string; visible: boolean; d: string }[] | undefined;
+  if (!Array.isArray(raw) || raw.length < 2) return undefined;
+  return raw.map((o) => {
+    const bin = atob(o.d), b = new Uint8Array(bin.length);
+    for (let k = 0; k < bin.length; k++) b[k] = bin.charCodeAt(k);
+    const a = new Int32Array(b.buffer), g = new VoxelGrid();
+    for (let k = 0; k + 3 < a.length; k += 4) g.set(a[k], a[k + 1], a[k + 2], a[k + 3]);
+    return { name: o.name ?? '', visible: o.visible !== false, grid: g };
+  });
 }

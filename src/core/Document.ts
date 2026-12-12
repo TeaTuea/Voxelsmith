@@ -4,11 +4,20 @@ import { Palette } from './Palette';
 import { DEFAULT_RENDER, defaultMaterials, sameMaterial, type Material, type RenderSettings } from './Materials';
 import { VoxelGrid, type Vec3 } from './VoxelGrid';
 
-export type ChangeKind = 'voxels' | 'palette' | 'bounds' | 'history' | 'selection' | 'file' | 'materials' | 'render';
+export type ChangeKind = 'voxels' | 'palette' | 'bounds' | 'history' | 'selection' | 'file' | 'materials' | 'render' | 'objects';
+
+/** One part of the model (a limb, a door…). Voxels are in world coordinates. */
+export interface SceneObject { id: number; name: string; grid: VoxelGrid; visible: boolean }
+let nextObjId = 1;
+export function newObject(name: string, grid = new VoxelGrid(), visible = true): SceneObject {
+  return { id: nextObjId++, name, grid, visible };
+}
 
 /** One open model: voxels, palette, size box, undo history and selection. */
 export class VoxDocument {
+  /** the object being edited (all editing tools work on this grid) */
   grid = new VoxelGrid();
+  objects: SceneObject[] = [newObject('', this.grid)];
   palette = new Palette();
   bounds = new Bounds(this.grid);
   history = new History();
@@ -122,14 +131,14 @@ export class VoxDocument {
     if (last && last._palIdx === i && this.history.index === this.history.stack.length && this.colorMergeOpen) {
       last._after = c;
       this.palette.colors[i] = c;
-      this.grid.markAllDirty();
+      this.markAllDirty();
       this.emit('palette');
       return;
     }
     const cmd = new FnCommand(
       label,
-      () => { this.palette.colors[i] = cmd._after!; this.grid.markAllDirty(); },
-      () => { this.palette.colors[i] = before; this.grid.markAllDirty(); },
+      () => { this.palette.colors[i] = cmd._after!; this.markAllDirty(); },
+      () => { this.palette.colors[i] = before; this.markAllDirty(); },
     ) as FnCommand & { _palIdx?: number; _after?: number };
     cmd._palIdx = i;
     cmd._after = c;
@@ -146,23 +155,24 @@ export class VoxDocument {
     const after = colors.slice();
     const matsBefore = this.materials.map((m) => ({ ...m }));
     const matsAfter = mats ? mats.map((m) => ({ ...m })) : null;
-    let edit: VoxelEdit | null = null;
-    if (remap) {
-      edit = new VoxelEdit(label, this.grid);
+    const edits: VoxelEdit[] = [];
+    if (remap) for (const o of this.objects) {
+      const edit = new VoxelEdit(label, o.grid);
       const ch: [number, number, number, number][] = [];
-      this.grid.forEach((x, y, z, v) => { if (remap[v] !== v) ch.push([x, y, z, v]); });
-      for (const [x, y, z, v] of ch) { this.grid.set(x, y, z, remap[v]); edit.record(x, y, z, v, remap[v]); }
+      o.grid.forEach((x, y, z, v) => { if (remap[v] !== v) ch.push([x, y, z, v]); });
+      for (const [x, y, z, v] of ch) { o.grid.set(x, y, z, remap[v]); edit.record(x, y, z, v, remap[v]); }
+      edits.push(edit);
     }
-    const e = edit;
+    const e = edits.length ? { redo: () => edits.forEach((x) => x.redo()), undo: () => edits.forEach((x) => x.undo()) } : null;
     const cmd = new FnCommand(
       label,
-      () => { this.paletteNotes = notesAfter.slice(); this.palette.colors = after.slice(); if (matsAfter) { this.materials = matsAfter.map((m) => ({ ...m })); this.emit('materials'); } if (e) e.redo(); this.grid.markAllDirty(); },
-      () => { this.paletteNotes = notesBefore.slice(); this.palette.colors = before.slice(); if (matsAfter) { this.materials = matsBefore.map((m) => ({ ...m })); this.emit('materials'); } if (e) e.undo(); this.grid.markAllDirty(); },
+      () => { this.paletteNotes = notesAfter.slice(); this.palette.colors = after.slice(); if (matsAfter) { this.materials = matsAfter.map((m) => ({ ...m })); this.emit('materials'); } if (e) e.redo(); this.markAllDirty(); },
+      () => { this.paletteNotes = notesBefore.slice(); this.palette.colors = before.slice(); if (matsAfter) { this.materials = matsBefore.map((m) => ({ ...m })); this.emit('materials'); } if (e) e.undo(); this.markAllDirty(); },
     );
     this.palette.colors = after.slice();
     this.paletteNotes = notesAfter.slice();
     if (matsAfter) { this.materials = matsAfter.map((m) => ({ ...m })); this.emit('materials'); }
-    this.grid.markAllDirty();
+    this.markAllDirty();
     this.history.push(cmd);
     this.emit('palette');
     this.emit('voxels');
@@ -205,6 +215,98 @@ export class VoxDocument {
     return this.history.dirty || this.extraDirty;
   }
 
+  // ---- objects ----
+  get active() { return Math.max(0, this.objects.findIndex((o) => o.grid === this.grid)); }
+  get activeObject() { return this.objects[this.active]; }
+
+  /** Edit another object. */
+  setActive(i: number) {
+    const o = this.objects[i];
+    if (!o || o.grid === this.grid) return;
+    this.end();
+    this.grid = o.grid;
+    this.bounds.grid = o.grid;
+    this.bounds.mode = 'auto';
+    this.selection.clear();
+    this.emit('objects'); this.emit('selection'); this.emit('bounds'); this.emit('voxels');
+  }
+
+  /** every object's voxels in one grid (visible ones only unless `all`) */
+  merged(all = false): VoxelGrid {
+    if (this.objects.length === 1) return this.objects[0].grid;
+    const g = new VoxelGrid();
+    for (const o of this.objects) if (all || o.visible) o.grid.forEach((x, y, z, v) => g.set(x, y, z, v));
+    return g;
+  }
+  get totalCount() { return this.objects.reduce((n, o) => n + o.grid.count, 0); }
+  markAllDirty() { for (const o of this.objects) o.grid.markAllDirty(); }
+
+  private objectsCmd(label: string, after: SceneObject[], activeAfter: SceneObject) {
+    const before = this.objects.slice(), activeBefore = this.activeObject;
+    const apply = (list: SceneObject[], act: SceneObject) => {
+      this.end();
+      this.objects = list.slice();
+      if (!this.objects.includes(act)) act = this.objects[0];
+      this.grid = act.grid; this.bounds.grid = act.grid;
+      this.selection.clear();
+      this.markAllDirty();
+      this.emit('objects'); this.emit('selection'); this.emit('voxels'); this.emit('bounds');
+    };
+    this.history.exec(new FnCommand(label, () => apply(after, activeAfter), () => apply(before, activeBefore)));
+  }
+  addObject(name?: string, grid?: VoxelGrid) {
+    const o = newObject(name ?? this.uniqueName('obj'), grid);
+    const list = this.objects.slice();
+    list.splice(this.active + 1, 0, o);
+    this.objectsCmd('Add object', list, o);
+    return o;
+  }
+  duplicateObject(i = this.active) {
+    const src = this.objects[i];
+    if (!src) return;
+    const o = newObject(this.uniqueName(src.name || 'obj'), src.grid.clone(), src.visible);
+    const list = this.objects.slice();
+    list.splice(i + 1, 0, o);
+    this.objectsCmd('Duplicate object', list, o);
+  }
+  deleteObject(i = this.active) {
+    if (this.objects.length <= 1) { this.history.exec(new VoxelEditClear(this.grid)); this.emit('voxels'); return; }
+    const list = this.objects.filter((_, k) => k !== i);
+    this.objectsCmd('Delete object', list, list[Math.min(i, list.length - 1)]);
+  }
+  /** Merge every visible object into one. */
+  mergeObjects() {
+    if (this.objects.length <= 1) return;
+    const o = newObject(this.objects[0].name || 'merged', this.merged(true));
+    this.objectsCmd('Merge objects', [o], o);
+  }
+  renameObject(i: number, name: string) {
+    const o = this.objects[i];
+    if (!o || o.name === name) return;
+    const before = o.name;
+    this.history.exec(new FnCommand('Rename object', () => { o.name = name; this.emit('objects'); }, () => { o.name = before; this.emit('objects'); }));
+  }
+  setVisible(i: number, v: boolean) {
+    const o = this.objects[i];
+    if (!o || o.visible === v) return;
+    o.visible = v;
+    o.grid.markAllDirty();
+    this.extraDirty = true;
+    this.emit('objects'); this.emit('voxels'); this.emit('history');
+  }
+  moveObject(from: number, to: number) {
+    if (from === to || !this.objects[from] || to < 0 || to >= this.objects.length) return;
+    const list = this.objects.slice();
+    const [o] = list.splice(from, 1);
+    list.splice(to, 0, o);
+    this.objectsCmd('Reorder objects', list, this.activeObject);
+  }
+  uniqueName(base: string) {
+    const stem = base.replace(/\s*\d+$/, '') || 'obj';
+    const names = new Set(this.objects.map((o) => o.name));
+    for (let n = 1; ; n++) if (!names.has(`${stem} ${n}`)) return `${stem} ${n}`;
+  }
+
   // ---- bounds ----
   setBounds(apply: () => void, label: string) {
     const before = this.bounds.state();
@@ -234,23 +336,41 @@ export class VoxDocument {
   }
 
   /** Replace everything (used by open/new). */
-  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[]) {
+  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[], objects?: { name: string; grid: VoxelGrid; visible: boolean }[]) {
     this.paletteNotes = notes ? notes.slice() : [];
     this.materials = materials ? materials.map((m) => ({ ...m })) : defaultMaterials();
     this.render = { ...DEFAULT_RENDER, ...(render ?? {}) };
     this.extraDirty = false;
-    this.grid.clear();
-    grid.forEach((x, y, z, v) => this.grid.set(x, y, z, v));
+    if (objects && objects.length > 1) {
+      this.objects = objects.map((o) => newObject(o.name, o.grid, o.visible));
+    } else {
+      const g = new VoxelGrid();
+      (objects?.[0]?.grid ?? grid).forEach((x, y, z, v) => g.set(x, y, z, v));
+      this.objects = [newObject(objects?.[0]?.name ?? '', g)];
+    }
+    this.grid = this.objects[0].grid;
+    this.bounds.grid = this.grid;
     this.palette = palette;
     if (bounds) this.bounds.setState(bounds);
     else this.bounds.mode = 'auto';
     this.selection.clear();
     this.history.clear();
-    this.grid.markAllDirty();
+    this.markAllDirty();
     this.emitAll();
     this.emit('materials');
     this.emit('render');
+    this.emit('objects');
     this.emit('file');
+  }
+}
+
+/** Undoable "clear all voxels" for the last remaining object. */
+class VoxelEditClear extends VoxelEdit {
+  constructor(grid: VoxelGrid) {
+    super('Clear object', grid);
+    const all: [number, number, number, number][] = [];
+    grid.forEach((x, y, z, v) => all.push([x, y, z, v]));
+    for (const [x, y, z, v] of all) this.record(x, y, z, v, 0);
   }
 }
 

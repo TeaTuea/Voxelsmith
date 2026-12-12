@@ -331,3 +331,14 @@ body.render-mode .nav-btn, body.render-mode .vbar.top { }
 .kb-chip.listening, .kb-add.listening { border-color: var(--on); color: var(--on); }
 .kb-add, .kb-reset { background: none; border: 1px solid transparent; opacity: .6; }
 .kb-add:hover, .kb-reset:hover { opacity: 1; border-color: #3a3a3a; }
+
+/* objects panel */
+.obj-list { display: flex; flex-direction: column; overflow-y: auto; max-height: 34vh; min-height: 24px; padding: 2px 0; }
+.obj-row { display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 6px 0 2px; border-radius: 3px; cursor: default; flex: none; }
+.obj-row:hover { background: var(--btn); }
+.obj-row.on { background: var(--on); color: #fff; }
+.obj-row:focus-visible { outline: 1px solid var(--on); }
+.obj-eye { width: 18px; min-width: 18px; height: 18px; padding: 0; background: none; border: none; font-size: 10px; color: inherit; opacity: .8; }
+.obj-eye.off { opacity: .35; }
+.obj-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.obj-count { font-size: 10px; opacity: .55; }

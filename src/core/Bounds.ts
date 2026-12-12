@@ -18,7 +18,7 @@ export class Bounds {
   min: Vec3 = [0, 0, 0];
   size: Vec3 = [32, 32, 32];
 
-  constructor(private grid: VoxelGrid) {}
+  constructor(public grid: VoxelGrid) {}
 
   state(): BoundsState {
     return { mode: this.mode, min: [...this.min] as Vec3, size: [...this.size] as Vec3 };
