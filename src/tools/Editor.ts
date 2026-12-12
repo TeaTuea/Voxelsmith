@@ -1,0 +1,897 @@
+import * as THREE from 'three';
+import type { VoxDocument } from '../core/Document';
+import type { Vec3 } from '../core/VoxelGrid';
+import type { GhostVoxel, Hit, Viewport } from '../render/Viewport';
+
+export type Action = 'add' | 'erase' | 'paint';
+export type Brush = 'voxel' | 'box' | 'line' | 'face' | 'fill';
+export type Tool = 'brush' | 'select' | 'pick';
+
+export interface ClipVoxel { x: number; y: number; z: number; c: number; rgb: number }
+export interface Clip { voxels: ClipVoxel[]; size: Vec3; origin: Vec3 }
+
+interface Floating {
+  voxels: ClipVoxel[];
+  size: Vec3;
+  offset: Vec3;
+  /** ghost follows the mouse until the user nudges it with keys */
+  follow: boolean;
+  label: string;
+  /** true when the doc has an open edit (Move lifts voxels out first) */
+  lifted: boolean;
+  /** ghost mesh needs rebuilding (new clip, rotate, flip) */
+  shapeDirty?: boolean;
+}
+
+type Op =
+  | { kind: 'stroke'; axis: number; layer: number; visited: Set<string>; last: Vec3 | null }
+  | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3 }
+  | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number }
+  | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
+  | { kind: 'select'; x0: number; y0: number; x1: number; y1: number; mode: 'replace' | 'add' | 'sub' }
+  | { kind: 'floatDrag'; axis: number; value: number; start: THREE.Vector3; startOffset: Vec3; moved: boolean };
+
+const key = (x: number, y: number, z: number) => x + ',' + y + ',' + z;
+const ACTION_COLOR: Record<Action, number> = { add: 0x7dffa0, erase: 0xff6b6b, paint: 0xffd166 };
+const MAX_FLOOD = 2_000_000;
+
+/** All interactive editing: brushes, selection, clipboard and the floating paste layer. */
+export class Editor {
+  action: Action = 'add';
+  brush: Brush = 'voxel';
+  tool: Tool = 'brush';
+  color = 24;
+  mirror: [boolean, boolean, boolean] = [false, false, false];
+  mirrorPivot: Vec3 = [0, 0, 0];
+  xraySelect = true;
+  clipboard: Clip | null = null;
+  floating: Floating | null = null;
+  hover: Hit | null = null;
+  private op: Op | null = null;
+  private lastClient = { x: 0, y: 0 };
+  private faceCache: { k: string; cells: Vec3[] } | null = null;
+  onChange: () => void = () => {};
+  onHint: (s: string) => void = () => {};
+  onToast: (s: string) => void = () => {};
+  selRect: HTMLElement;
+
+  constructor(public doc: VoxDocument, public vp: Viewport) {
+    const c = vp.canvas;
+    c.addEventListener('pointerdown', (e) => this.down(e));
+    window.addEventListener('pointermove', (e) => this.move(e));
+    window.addEventListener('pointerup', (e) => this.up(e));
+    c.addEventListener('pointerleave', () => { if (!this.op) this.clearHover(); });
+    doc.on((k) => { if (k === 'voxels') this.faceCache = null; });
+    this.selRect = document.createElement('div');
+    this.selRect.className = 'sel-rect';
+    c.parentElement!.appendChild(this.selRect);
+  }
+
+  // ------------------------------------------------------------ state
+  setAction(a: Action) { this.action = a; this.tool = 'brush'; this.changed(); }
+  setBrush(b: Brush) { this.brush = b; this.tool = 'brush'; this.changed(); }
+  setTool(t: Tool) { this.tool = t; this.changed(); }
+  setColor(i: number) { this.color = Math.max(1, Math.min(255, i)); this.changed(); }
+  toggleMirror(a: number) {
+    this.mirror[a] = !this.mirror[a];
+    this.vp.setMirror(this.mirror, this.mirrorPivot);
+    this.changed();
+  }
+  centerMirror() {
+    const b = this.doc.grid.bounds();
+    this.mirrorPivot = b ? [(b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2] : [0, 0, 0];
+    this.vp.setMirror(this.mirror, this.mirrorPivot);
+    this.changed();
+  }
+
+  private changed() {
+    this.cancelOp();
+    this.onChange();
+    this.updateHint();
+    this.refreshHover();
+  }
+
+  updateHint() {
+    if (this.floating) {
+      this.onHint(this.floating.follow
+        ? 'Click to place · arrows / PgUp / PgDn nudge · R rotate · Esc cancel'
+        : 'Drag to move · arrows / PgUp / PgDn nudge · R rotate · Enter or click to place · G follow mouse · Esc cancel');
+      return;
+    }
+    if (this.op?.kind === 'box' && this.op.phase === 'height') {
+      this.onHint(`Height ${this.op.height} — move the mouse to change it, click to confirm, Esc to cancel`);
+      return;
+    }
+    if (this.tool === 'select') { this.onHint('Drag a box to select · click a voxel · double-click selects connected · Shift adds · Ctrl removes'); return; }
+    if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour (Alt+click works in any tool)'); return; }
+    const verb = { add: 'add', erase: 'erase', paint: 'paint' }[this.action];
+    const hints: Record<Brush, string> = {
+      voxel: `Click or drag to ${verb} voxels (dragging stays on one layer)`,
+      box: `Drag a rectangle, then move up/down for height and click to ${verb}`,
+      line: `Drag to draw a line of voxels`,
+      face: this.action === 'paint' ? 'Click a surface to paint the whole flat face' : `Click a surface (drag to ${this.action === 'add' ? 'extrude' : 'dig'} several layers)`,
+      fill: this.action === 'add' ? 'Click to fill an enclosed flat area inside the model size' : `Click to ${verb} all connected voxels of the same colour`,
+    };
+    this.onHint(hints[this.brush]);
+  }
+
+  // ------------------------------------------------------------ helpers
+  /** Mirrored copies of a cell (including itself). */
+  private mirrored(p: Vec3): Vec3[] {
+    let out: Vec3[] = [p];
+    for (let a = 0; a < 3; a++) {
+      if (!this.mirror[a]) continue;
+      const add: Vec3[] = [];
+      for (const q of out) {
+        const m = [...q] as Vec3;
+        m[a] = Math.round(2 * this.mirrorPivot[a] - q[a] - 1);
+        if (m[a] !== q[a]) add.push(m);
+      }
+      out = out.concat(add);
+    }
+    return out;
+  }
+
+  /** Apply the current action to one cell (and its mirrors). */
+  private apply(p: Vec3, action = this.action) {
+    for (const q of this.mirrored(p)) {
+      const cur = this.doc.grid.get(q[0], q[1], q[2]);
+      if (action === 'add') { if (!cur) this.doc.set(q[0], q[1], q[2], this.color); }
+      else if (action === 'erase') { if (cur) this.doc.set(q[0], q[1], q[2], 0); }
+      else if (cur) this.doc.set(q[0], q[1], q[2], this.color);
+    }
+  }
+
+  private target(h: Hit): Vec3 | null {
+    if (this.action === 'add') return h.place;
+    return h.voxel ? h.pos : null;
+  }
+
+  private axisOf(n: Vec3) {
+    return n[0] ? 0 : n[1] ? 1 : 2;
+  }
+
+  /** Cell on a layer under the mouse. */
+  private cellOnLayer(e: { clientX: number; clientY: number }, axis: number, layer: number): Vec3 | null {
+    const p = this.vp.rayPlane(e.clientX, e.clientY, axis, layer + 0.5);
+    if (!p) return null;
+    const c: Vec3 = [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z)];
+    c[axis] = layer;
+    return c;
+  }
+
+  private static line(a: Vec3, b: Vec3): Vec3[] {
+    const n = Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1]), Math.abs(b[2] - a[2]));
+    const out: Vec3[] = [];
+    for (let i = 0; i <= n; i++) {
+      const t = n === 0 ? 0 : i / n;
+      out.push([Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)]);
+    }
+    return out;
+  }
+
+  private boxCells(op: Extract<Op, { kind: 'box' }>): [Vec3, Vec3] {
+    const lo = [Math.min(op.a[0], op.b[0]), Math.min(op.a[1], op.b[1]), Math.min(op.a[2], op.b[2])] as Vec3;
+    const hi = [Math.max(op.a[0], op.b[0]), Math.max(op.a[1], op.b[1]), Math.max(op.a[2], op.b[2])] as Vec3;
+    const ext = (op.height - 1) * op.dir;
+    if (ext > 0) hi[op.axis] += ext; else lo[op.axis] += ext;
+    return [lo, hi];
+  }
+
+  /** Connected exposed faces on one layer (the Face brush region). */
+  private faceRegion(h: Hit): Vec3[] {
+    const axis = this.axisOf(h.normal);
+    const n = h.normal;
+    const k = key(...h.pos) + '|' + n.join(',');
+    if (this.faceCache?.k === k) return this.faceCache.cells;
+    const g = this.doc.grid;
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    const seen = new Set<string>([key(...h.pos)]);
+    const stack: Vec3[] = [h.pos];
+    const cells: Vec3[] = [];
+    while (stack.length && cells.length < 500_000) {
+      const p = stack.pop()!;
+      cells.push(p);
+      for (const [da, db] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const q = [...p] as Vec3;
+        q[u] += da; q[v] += db;
+        const kk = key(...q);
+        if (seen.has(kk)) continue;
+        seen.add(kk);
+        if (!g.get(q[0], q[1], q[2])) continue;
+        if (g.get(q[0] + n[0], q[1] + n[1], q[2] + n[2])) continue;
+        stack.push(q);
+      }
+    }
+    this.faceCache = { k, cells };
+    return cells;
+  }
+
+  /** Connected voxels of the same colour (6-neighbour). */
+  floodSameColor(start: Vec3): Vec3[] {
+    const g = this.doc.grid;
+    const c = g.get(...start);
+    if (!c) return [];
+    const seen = new Set<string>([key(...start)]);
+    const stack: Vec3[] = [start];
+    const out: Vec3[] = [];
+    while (stack.length && out.length < MAX_FLOOD) {
+      const p = stack.pop()!;
+      out.push(p);
+      for (const d of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+        const q: Vec3 = [p[0] + d[0], p[1] + d[1], p[2] + d[2]];
+        const kk = key(...q);
+        if (seen.has(kk)) continue;
+        seen.add(kk);
+        if (g.get(...q) === c) stack.push(q);
+      }
+    }
+    return out;
+  }
+
+  /** 2D fill of empty cells on a layer, bounded by the model size box. */
+  private floodEmpty2D(start: Vec3, axis: number): Vec3[] | null {
+    const b = this.doc.bounds.box();
+    if (!b) return null;
+    const g = this.doc.grid;
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    if (start[axis] < b.min[axis] || start[axis] > b.max[axis]) return null;
+    const seen = new Set<string>([key(...start)]);
+    const stack: Vec3[] = [start];
+    const out: Vec3[] = [];
+    while (stack.length) {
+      const p = stack.pop()!;
+      if (p[u] < b.min[u] || p[u] > b.max[u] || p[v] < b.min[v] || p[v] > b.max[v]) return null; // leaked out
+      out.push(p);
+      if (out.length > MAX_FLOOD) return null;
+      for (const [da, db] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const q = [...p] as Vec3;
+        q[u] += da; q[v] += db;
+        const kk = key(...q);
+        if (seen.has(kk)) continue;
+        seen.add(kk);
+        if (!g.get(...q)) stack.push(q);
+      }
+    }
+    return out;
+  }
+
+  private ghostOf(cells: Vec3[], color: number): GhostVoxel[] {
+    const out: GhostVoxel[] = [];
+    for (const c of cells) for (const q of this.mirrored(c)) out.push({ x: q[0], y: q[1], z: q[2], color });
+    return out;
+  }
+
+  private colorHex() {
+    return this.doc.palette.get(this.color);
+  }
+
+  // ------------------------------------------------------------ pointer
+  private isToolButton(e: PointerEvent) {
+    if (e.button !== 0) return false;
+    // Alt+Shift+left pans the camera (default preset); Alt+left orbits in Blender preset
+    if (e.altKey && e.shiftKey) return false;
+    if (e.altKey && this.vp.cam.preset === 'blender') return false;
+    return true;
+  }
+
+  private down(e: PointerEvent) {
+    if (!this.isToolButton(e)) return;
+    try { this.vp.canvas.setPointerCapture(e.pointerId); } catch { /* synthetic events */ }
+    this.lastClient = { x: e.clientX, y: e.clientY };
+
+    if (this.floating) return this.floatDown(e);
+
+    // box height phase: click confirms
+    if (this.op?.kind === 'box' && this.op.phase === 'height') { this.commitBox(); return; }
+
+    if (e.altKey || this.tool === 'pick') {
+      const h = this.vp.pick(e.clientX, e.clientY, false);
+      if (h?.voxel) { this.setColor(h.voxel); this.onToast(`Picked colour ${h.voxel}`); }
+      return;
+    }
+
+    if (this.tool === 'select') {
+      if (e.detail === 2) {
+        const h = this.vp.pick(e.clientX, e.clientY, false);
+        if (h?.voxel) this.applySelection(this.floodSameColor(h.pos).map((p) => key(...p)), this.selMode(e));
+        return;
+      }
+      this.op = { kind: 'select', x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, mode: this.selMode(e) };
+      return;
+    }
+
+    const h = this.vp.pick(e.clientX, e.clientY);
+    if (!h) return;
+    const t = this.target(h);
+    if (!t) return;
+    const axis = this.axisOf(h.normal);
+    const label = { add: 'Add', erase: 'Erase', paint: 'Paint' }[this.action];
+
+    switch (this.brush) {
+      case 'voxel':
+        this.doc.begin(`${label} voxels`);
+        this.op = { kind: 'stroke', axis, layer: t[axis], visited: new Set([key(...t)]), last: t };
+        this.apply(t);
+        break;
+      case 'box':
+        this.op = {
+          kind: 'box', phase: 'rect', a: t, b: t, axis, height: 1,
+          dir: this.action === 'add' ? h.normal[axis] : -h.normal[axis],
+          origin: new THREE.Vector3(),
+        };
+        this.previewOp();
+        break;
+      case 'line':
+        this.op = { kind: 'line', a: t, b: t, axis, layer: t[axis] };
+        this.previewOp();
+        break;
+      case 'face': {
+        if (!h.voxel) return;
+        const cells = this.faceRegion(h);
+        const o = new THREE.Vector3(h.pos[0] + 0.5, h.pos[1] + 0.5, h.pos[2] + 0.5);
+        this.op = { kind: 'face', cells, axis, dir: this.action === 'add' ? h.normal[axis] : -h.normal[axis], height: 1, origin: o };
+        this.previewOp();
+        break;
+      }
+      case 'fill':
+        this.fill(h);
+        break;
+    }
+  }
+
+  private selMode(e: PointerEvent | KeyboardEvent): 'replace' | 'add' | 'sub' {
+    return e.shiftKey ? 'add' : e.ctrlKey || e.metaKey ? 'sub' : 'replace';
+  }
+
+  private move(e: PointerEvent) {
+    if (e.target !== this.vp.canvas && !this.op) return;
+    this.lastClient = { x: e.clientX, y: e.clientY };
+    if (this.vp.cam.dragging) return;
+    const op = this.op;
+
+    if (this.floating) { this.floatMove(e); return; }
+
+    if (!op) { this.updateHover(e); return; }
+
+    switch (op.kind) {
+      case 'stroke': {
+        if (this.action === 'paint') {
+          const h = this.vp.pick(e.clientX, e.clientY, false);
+          if (h?.voxel) {
+            const k = key(...h.pos);
+            if (!op.visited.has(k)) { op.visited.add(k); this.apply(h.pos); }
+          }
+          this.updateHover(e);
+          break;
+        }
+        const c = this.cellOnLayer(e, op.axis, op.layer);
+        if (!c) break;
+        const pts = op.last ? Editor.line(op.last, c) : [c];
+        for (const p of pts) {
+          const k = key(...p);
+          if (op.visited.has(k)) continue;
+          op.visited.add(k);
+          this.apply(p);
+        }
+        op.last = c;
+        this.vp.setCursor(c, ACTION_COLOR[this.action]);
+        break;
+      }
+      case 'box': {
+        if (op.phase === 'rect') {
+          const c = this.cellOnLayer(e, op.axis, op.a[op.axis]);
+          if (c) op.b = c;
+        } else {
+          const t = this.vp.rayAxisParam(e.clientX, e.clientY, op.origin, op.axis);
+          op.height = Math.max(1, Math.round(t * op.dir) + 1);
+          this.updateHint();
+        }
+        this.previewOp();
+        break;
+      }
+      case 'line': {
+        const c = this.cellOnLayer(e, op.axis, op.layer);
+        if (c) op.b = c;
+        this.previewOp();
+        break;
+      }
+      case 'face': {
+        if (this.action === 'paint') break;
+        const t = this.vp.rayAxisParam(e.clientX, e.clientY, op.origin, op.axis);
+        op.height = Math.max(1, Math.round(t * op.dir) + 1);
+        this.previewOp();
+        this.onHint(`${this.action === 'add' ? 'Extrude' : 'Dig'} ${op.height} layer${op.height > 1 ? 's' : ''} — release to apply`);
+        break;
+      }
+      case 'select': {
+        op.x1 = e.clientX; op.y1 = e.clientY;
+        const r = this.vp.canvas.getBoundingClientRect();
+        Object.assign(this.selRect.style, {
+          display: 'block',
+          left: Math.min(op.x0, op.x1) - r.left + 'px',
+          top: Math.min(op.y0, op.y1) - r.top + 'px',
+          width: Math.abs(op.x1 - op.x0) + 'px',
+          height: Math.abs(op.y1 - op.y0) + 'px',
+        });
+        break;
+      }
+      case 'floatDrag':
+        this.floatMove(e);
+        break;
+    }
+  }
+
+  private up(e: PointerEvent) {
+    if (e.button !== 0) return;
+    const op = this.op;
+    if (!op) return;
+    switch (op.kind) {
+      case 'stroke':
+        this.doc.end();
+        this.op = null;
+        break;
+      case 'box':
+        if (op.phase === 'rect') {
+          op.phase = 'height';
+          op.origin = new THREE.Vector3(
+            (op.a[0] + op.b[0]) / 2 + 0.5, (op.a[1] + op.b[1]) / 2 + 0.5, (op.a[2] + op.b[2]) / 2 + 0.5,
+          );
+          this.updateHint();
+        }
+        break;
+      case 'line': {
+        this.doc.begin('Line');
+        for (const p of Editor.line(op.a, op.b)) this.apply(p);
+        this.doc.end();
+        this.op = null;
+        this.vp.setGhost([]);
+        break;
+      }
+      case 'face': {
+        const n = [0, 0, 0];
+        n[op.axis] = op.dir;
+        this.doc.begin(this.action === 'add' ? 'Extrude face' : this.action === 'erase' ? 'Dig face' : 'Paint face');
+        if (this.action === 'paint') for (const c of op.cells) this.apply(c);
+        else if (this.action === 'add') {
+          for (let k = 1; k <= op.height; k++) for (const c of op.cells) this.apply([c[0] + n[0] * k, c[1] + n[1] * k, c[2] + n[2] * k]);
+        } else {
+          for (let k = 0; k < op.height; k++) for (const c of op.cells) this.apply([c[0] + n[0] * k, c[1] + n[1] * k, c[2] + n[2] * k]);
+        }
+        this.doc.end();
+        this.op = null;
+        this.faceCache = null;
+        this.vp.setGhost([]);
+        this.updateHint();
+        break;
+      }
+      case 'select':
+        this.finishSelect(op);
+        this.op = null;
+        this.selRect.style.display = 'none';
+        break;
+      case 'floatDrag':
+        this.op = null;
+        if (!op.moved) this.commitFloat();
+        break;
+    }
+    this.refreshHover();
+  }
+
+  private previewOp() {
+    const op = this.op;
+    const col = this.action === 'erase' ? 0xff6b6b : this.colorHex();
+    if (!op) return;
+    if (op.kind === 'box') {
+      const [lo, hi] = this.boxCells(op);
+      this.vp.setPreviewBox(lo, hi, col, ACTION_COLOR[this.action]);
+      const d = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
+      if (op.phase === 'rect') this.onHint(`Box ${d.join(' × ')} — release, then set height`);
+      // mirrored boxes
+      const ghosts: GhostVoxel[] = [];
+      if (this.mirror.some(Boolean)) {
+        const corners = this.mirrored(lo).map((m, i) => [m, this.mirrored(hi)[i]]);
+        for (const [a, b] of corners.slice(1)) {
+          const l = [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.min(a[2], b[2])];
+          const h = [Math.max(a[0], b[0]), Math.max(a[1], b[1]), Math.max(a[2], b[2])];
+          if ((h[0] - l[0] + 1) * (h[1] - l[1] + 1) * (h[2] - l[2] + 1) > 50000) continue;
+          for (let x = l[0]; x <= h[0]; x++) for (let y = l[1]; y <= h[1]; y++) for (let z = l[2]; z <= h[2]; z++) ghosts.push({ x, y, z, color: col });
+        }
+      }
+      this.vp.setGhost(ghosts, 0.35);
+    } else if (op.kind === 'line') {
+      this.vp.setGhost(this.ghostOf(Editor.line(op.a, op.b), col));
+    } else if (op.kind === 'face') {
+      const n = [0, 0, 0];
+      n[op.axis] = op.dir;
+      const cells: Vec3[] = [];
+      if (this.action === 'paint') cells.push(...op.cells);
+      else {
+        const s = this.action === 'add' ? 1 : 0;
+        for (let k = s; k < s + op.height; k++) for (const c of op.cells) cells.push([c[0] + n[0] * k, c[1] + n[1] * k, c[2] + n[2] * k]);
+      }
+      this.vp.setGhost(this.ghostOf(cells.slice(0, 300_000), col), this.action === 'erase' ? 0.6 : 0.5);
+    }
+  }
+
+  private commitBox() {
+    const op = this.op;
+    if (op?.kind !== 'box') return;
+    const [lo, hi] = this.boxCells(op);
+    const vol = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+    if (vol > 20_000_000) { this.onToast('That box is too big (over 20 million voxels)'); this.cancelOp(); return; }
+    this.doc.begin({ add: 'Add box', erase: 'Erase box', paint: 'Paint box' }[this.action]);
+    for (let x = lo[0]; x <= hi[0]; x++) for (let y = lo[1]; y <= hi[1]; y++) for (let z = lo[2]; z <= hi[2]; z++) this.apply([x, y, z]);
+    this.doc.end();
+    this.op = null;
+    this.vp.setPreviewBox(null);
+    this.vp.setGhost([]);
+    this.updateHint();
+  }
+
+  private fill(h: Hit) {
+    if (this.action === 'add') {
+      const cells = this.floodEmpty2D(h.place, this.axisOf(h.normal));
+      if (!cells) { this.onToast('Fill needs an area enclosed by voxels inside the model size'); return; }
+      this.doc.begin('Fill');
+      for (const c of cells) this.apply(c);
+      this.doc.end();
+      return;
+    }
+    if (!h.voxel) return;
+    const cells = this.floodSameColor(h.pos);
+    this.doc.begin(this.action === 'erase' ? 'Erase connected' : 'Paint connected');
+    for (const c of cells) this.apply(c);
+    this.doc.end();
+  }
+
+  cancelOp() {
+    const op = this.op;
+    this.op = null;
+    if (op?.kind === 'stroke') this.doc.end();
+    if (op?.kind === 'select') this.selRect.style.display = 'none';
+    this.vp.setPreviewBox(null);
+    if (!this.floating) this.vp.setGhost([]);
+  }
+
+  // ------------------------------------------------------------ hover
+  private clearHover() {
+    this.hover = null;
+    this.vp.setCursor(null);
+    if (!this.floating && !this.op) this.vp.setGhost([]);
+    this.onChange();
+  }
+
+  refreshHover() {
+    this.updateHover({ clientX: this.lastClient.x, clientY: this.lastClient.y });
+  }
+
+  private updateHover(e: { clientX: number; clientY: number }) {
+    if (this.floating || this.op) return;
+    const h = this.vp.pick(e.clientX, e.clientY, this.tool === 'brush' && this.action === 'add');
+    this.hover = h;
+    if (!h) { this.vp.setCursor(null); this.vp.setGhost([]); this.onChange(); return; }
+    if (this.tool === 'select' || this.tool === 'pick') {
+      this.vp.setCursor(h.voxel ? h.pos : null, this.tool === 'select' ? 0x4da3ff : 0xffffff);
+      this.vp.setGhost([]);
+    } else if (this.brush === 'face' && h.voxel) {
+      const cells = this.faceRegion(h);
+      this.vp.setCursor(null);
+      const n = h.normal;
+      const shown = this.action === 'add' ? cells.map((c) => [c[0] + n[0], c[1] + n[1], c[2] + n[2]] as Vec3) : cells;
+      this.vp.setGhost(this.ghostOf(shown.slice(0, 200_000), this.action === 'erase' ? 0xff6b6b : this.colorHex()), 0.35);
+    } else {
+      const t = this.target(h);
+      this.vp.setCursor(t, ACTION_COLOR[this.action]);
+      if (t && this.mirror.some(Boolean)) {
+        this.vp.setGhost(this.ghostOf([t], this.action === 'erase' ? 0xff6b6b : this.colorHex()).slice(1), 0.4);
+      } else this.vp.setGhost([]);
+    }
+    this.onChange();
+  }
+
+  // ------------------------------------------------------------ selection
+  private applySelection(keys: string[], mode: 'replace' | 'add' | 'sub') {
+    let sel: Set<string>;
+    if (mode === 'replace') sel = new Set(keys);
+    else {
+      sel = new Set(this.doc.selection);
+      for (const k of keys) mode === 'add' ? sel.add(k) : sel.delete(k);
+    }
+    this.doc.setSelection(sel);
+  }
+
+  private finishSelect(op: Extract<Op, { kind: 'select' }>) {
+    const w = Math.abs(op.x1 - op.x0), h = Math.abs(op.y1 - op.y0);
+    if (w < 4 && h < 4) {
+      const hit = this.vp.pick(op.x0, op.y0, false);
+      if (hit?.voxel) this.applySelection([key(...hit.pos)], op.mode === 'replace' ? 'replace' : op.mode);
+      else if (op.mode === 'replace') this.doc.setSelection([]);
+      return;
+    }
+    const x0 = Math.min(op.x0, op.x1), x1 = Math.max(op.x0, op.x1);
+    const y0 = Math.min(op.y0, op.y1), y1 = Math.max(op.y0, op.y1);
+    const rect = this.vp.canvas.getBoundingClientRect();
+    const out = { x: 0, y: 0 };
+    const keys: string[] = [];
+    const cam = this.vp.cam.camera.position;
+    this.doc.grid.forEach((x, y, z) => {
+      if (!this.vp.project(x + 0.5, y + 0.5, z + 0.5, out, rect)) return;
+      if (out.x < x0 || out.x > x1 || out.y < y0 || out.y > y1) return;
+      if (!this.xraySelect && !this.visibleFrom(x, y, z, cam)) return;
+      keys.push(key(x, y, z));
+    });
+    this.applySelection(keys, op.mode);
+  }
+
+  /** True if the voxel has an exposed face looking roughly toward the camera and no voxel blocks it. */
+  private visibleFrom(x: number, y: number, z: number, cam: THREE.Vector3) {
+    const ray = new THREE.Ray(cam.clone(), new THREE.Vector3(x + 0.5, y + 0.5, z + 0.5).sub(cam).normalize());
+    const h = this.vp.castRay(ray);
+    return !!h && h.pos[0] === x && h.pos[1] === y && h.pos[2] === z;
+  }
+
+  selectAll() {
+    const keys: string[] = [];
+    this.doc.grid.forEach((x, y, z) => keys.push(key(x, y, z)));
+    this.doc.setSelection(keys);
+  }
+  selectNone() { this.doc.setSelection([]); }
+  invertSelection() {
+    const keys: string[] = [];
+    this.doc.grid.forEach((x, y, z) => { const k = key(x, y, z); if (!this.doc.selection.has(k)) keys.push(k); });
+    this.doc.setSelection(keys);
+  }
+  selectColor(idx: number) {
+    const keys: string[] = [];
+    this.doc.grid.forEach((x, y, z, v) => { if (v === idx) keys.push(key(x, y, z)); });
+    this.doc.setSelection(keys);
+  }
+
+  deleteSelection() {
+    const coords = this.doc.selectedCoords();
+    if (!coords.length) return;
+    this.doc.begin('Delete');
+    for (const [x, y, z] of coords) this.doc.set(x, y, z, 0);
+    this.doc.end();
+    this.doc.setSelection([]);
+  }
+
+  paintSelection() {
+    const coords = this.doc.selectedCoords();
+    if (!coords.length) return;
+    this.doc.begin('Paint selection');
+    for (const [x, y, z] of coords) this.doc.set(x, y, z, this.color);
+    this.doc.end();
+  }
+
+  // ------------------------------------------------------------ clipboard
+  copy(): boolean {
+    const coords = this.doc.selectedCoords();
+    if (!coords.length) { this.onToast('Nothing selected — use Select (S) or Ctrl+A first'); return false; }
+    const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (const p of coords) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], p[a]); max[a] = Math.max(max[a], p[a]); }
+    this.clipboard = {
+      origin: min,
+      size: [max[0] - min[0] + 1, max[1] - min[1] + 1, max[2] - min[2] + 1],
+      voxels: coords.map(([x, y, z]) => {
+        const c = this.doc.grid.get(x, y, z);
+        return { x: x - min[0], y: y - min[1], z: z - min[2], c, rgb: this.doc.palette.get(c) };
+      }),
+    };
+    this.onToast(`Copied ${coords.length} voxel${coords.length > 1 ? 's' : ''}`);
+    return true;
+  }
+
+  cut() {
+    if (!this.copy()) return;
+    this.doc.begin('Cut');
+    for (const [x, y, z] of this.doc.selectedCoords()) this.doc.set(x, y, z, 0);
+    this.doc.end();
+    this.doc.setSelection([]);
+  }
+
+  /** Paste attached to the mouse (inPlace: at the copied position, nudge with keys). */
+  paste(inPlace = false) {
+    if (!this.clipboard) { this.onToast('Clipboard is empty'); return; }
+    this.cancelFloat();
+    const clip = this.clipboard;
+    // map colours into this palette (exact index if it still has the same colour)
+    const pal = this.doc.palette;
+    const voxels = clip.voxels.map((v) => ({ ...v, c: pal.get(v.c) === v.rgb ? v.c : pal.nearest(v.rgb) }));
+    this.floating = { voxels, size: [...clip.size] as Vec3, offset: [...clip.origin] as Vec3, follow: !inPlace, label: 'Paste', lifted: false };
+    this.doc.setSelection([]);
+    this.floatMove({ clientX: this.lastClient.x, clientY: this.lastClient.y });
+    this.renderFloat();
+    this.onChange();
+    this.updateHint();
+  }
+
+  duplicate() {
+    if (!this.copy()) return;
+    this.paste(true);
+    if (this.floating) { this.floating.label = 'Duplicate'; this.nudge([1, 0, 0]); }
+  }
+
+  /** Lift the selection into a floating layer that can be moved. */
+  moveSelection() {
+    const coords = this.doc.selectedCoords();
+    if (!coords.length) { this.onToast('Select voxels to move first'); return; }
+    this.cancelFloat();
+    this.cancelOp();
+    const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
+    for (const p of coords) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], p[a]); max[a] = Math.max(max[a], p[a]); }
+    const voxels = coords.map(([x, y, z]) => {
+      const c = this.doc.grid.get(x, y, z);
+      return { x: x - min[0], y: y - min[1], z: z - min[2], c, rgb: this.doc.palette.get(c) };
+    });
+    this.doc.begin('Move');
+    for (const [x, y, z] of coords) this.doc.set(x, y, z, 0, true);
+    this.floating = { voxels, size: [max[0] - min[0] + 1, max[1] - min[1] + 1, max[2] - min[2] + 1], offset: min, follow: false, label: 'Move', lifted: true };
+    this.doc.setSelection([]);
+    this.renderFloat();
+    this.onChange();
+    this.updateHint();
+  }
+
+  private renderFloat() {
+    const f = this.floating;
+    if (!f) { this.vp.setGhost([]); this.vp.setPreviewBox(null); return; }
+    const pal = this.doc.palette;
+    if (f.shapeDirty !== false) {
+      this.vp.setGhost(f.voxels.map((v) => ({ x: v.x, y: v.y, z: v.z, color: pal.get(v.c) })), 0.75);
+      f.shapeDirty = false;
+    }
+    this.vp.moveGhost(f.offset);
+    this.vp.setPreviewBox(f.offset, [f.offset[0] + f.size[0] - 1, f.offset[1] + f.size[1] - 1, f.offset[2] + f.size[2] - 1], 0x4da3ff, 0x4da3ff, 0);
+    this.vp.setCursor(null);
+  }
+
+  private floatDown(e: PointerEvent) {
+    const f = this.floating!;
+    if (f.follow) { this.commitFloat(); return; }
+    // drag on a plane: horizontal unless the camera looks from the side
+    const dir = new THREE.Vector3();
+    this.vp.cam.camera.getWorldDirection(dir);
+    let axis = 1;
+    if (Math.abs(dir.y) < 0.35) axis = Math.abs(dir.x) > Math.abs(dir.z) ? 0 : 2;
+    const value = f.offset[axis] + (axis === 1 ? 0 : f.size[axis] / 2);
+    const start = this.vp.rayPlane(e.clientX, e.clientY, axis, value);
+    if (!start) { this.commitFloat(); return; }
+    this.op = { kind: 'floatDrag', axis, value, start, startOffset: [...f.offset] as Vec3, moved: false };
+  }
+
+  private floatMove(e: { clientX: number; clientY: number }) {
+    const f = this.floating;
+    if (!f) return;
+    const op = this.op;
+    if (op?.kind === 'floatDrag') {
+      const p = this.vp.rayPlane(e.clientX, e.clientY, op.axis, op.value);
+      if (!p) return;
+      const d = p.sub(op.start);
+      const nd: Vec3 = [Math.round(d.x), Math.round(d.y), Math.round(d.z)];
+      nd[op.axis] = 0;
+      if (nd[0] || nd[1] || nd[2]) op.moved = true;
+      f.offset = [op.startOffset[0] + nd[0], op.startOffset[1] + nd[1], op.startOffset[2] + nd[2]];
+      this.renderFloat();
+      return;
+    }
+    if (!f.follow) return;
+    const h = this.vp.pick(e.clientX, e.clientY);
+    if (!h) return;
+    const axis = this.axisOf(h.normal);
+    const anchor: Vec3 = [Math.floor(f.size[0] / 2), 0, Math.floor(f.size[2] / 2)];
+    if (axis === 1 && h.normal[1] < 0) anchor[1] = f.size[1] - 1;
+    if (axis !== 1) anchor[axis] = h.normal[axis] > 0 ? 0 : f.size[axis] - 1;
+    f.offset = [h.place[0] - anchor[0], h.place[1] - anchor[1], h.place[2] - anchor[2]];
+    this.renderFloat();
+  }
+
+  nudge(d: Vec3) {
+    const f = this.floating;
+    if (!f) return;
+    f.follow = false;
+    f.offset = [f.offset[0] + d[0], f.offset[1] + d[1], f.offset[2] + d[2]];
+    this.renderFloat();
+    this.updateHint();
+  }
+
+  /** Arrow keys relative to the camera: returns the world step for screen right/up. */
+  cameraAxes(): { right: Vec3; forward: Vec3 } {
+    const dir = new THREE.Vector3();
+    this.vp.cam.camera.getWorldDirection(dir);
+    const right = new THREE.Vector3().crossVectors(dir, new THREE.Vector3(0, 1, 0));
+    const snap = (v: THREE.Vector3): Vec3 =>
+      Math.abs(v.x) > Math.abs(v.z) ? [Math.sign(v.x), 0, 0] : [0, 0, Math.sign(v.z) || 1];
+    return { right: snap(right), forward: snap(dir) };
+  }
+
+  rotateFloat(axis = 1) {
+    const f = this.floating;
+    if (!f) return;
+    // rotate 90° about `axis`, keeping the box centre in place
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    const su = f.size[u];
+    for (const vx of f.voxels) {
+      const p = [vx.x, vx.y, vx.z];
+      const nu = p[v], nv = su - 1 - p[u];
+      p[u] = nu; p[v] = nv;
+      [vx.x, vx.y, vx.z] = p;
+    }
+    const ns = [...f.size] as Vec3;
+    ns[u] = f.size[v]; ns[v] = f.size[u];
+    f.offset[u] += Math.floor((f.size[u] - ns[u]) / 2);
+    f.offset[v] += Math.floor((f.size[v] - ns[v]) / 2);
+    f.size = ns;
+    f.shapeDirty = true;
+    this.renderFloat();
+  }
+
+  flipFloat(axis: number) {
+    const f = this.floating;
+    if (!f) return;
+    const n = f.size[axis] - 1;
+    for (const vx of f.voxels) {
+      if (axis === 0) vx.x = n - vx.x; else if (axis === 1) vx.y = n - vx.y; else vx.z = n - vx.z;
+    }
+    f.shapeDirty = true;
+    this.renderFloat();
+  }
+
+  setFollow(on: boolean) {
+    if (!this.floating) return;
+    this.floating.follow = on;
+    this.floatMove({ clientX: this.lastClient.x, clientY: this.lastClient.y });
+    this.updateHint();
+  }
+
+  commitFloat() {
+    const f = this.floating;
+    if (!f) return;
+    if (!f.lifted) this.doc.begin(f.label);
+    const keys: string[] = [];
+    let blocked = 0;
+    for (const v of f.voxels) {
+      const x = v.x + f.offset[0], y = v.y + f.offset[1], z = v.z + f.offset[2];
+      if (this.doc.set(x, y, z, v.c)) keys.push(key(x, y, z));
+      else blocked++;
+    }
+    this.doc.end();
+    this.floating = null;
+    this.op = null;
+    this.renderFloat();
+    this.doc.setSelection(keys);
+    if (blocked) this.onToast(`${blocked} voxels were outside the fixed model size and were dropped`);
+    this.onChange();
+    this.updateHint();
+  }
+
+  cancelFloat() {
+    const f = this.floating;
+    if (!f) return;
+    if (f.lifted) {
+      this.doc.cancel();
+    }
+    this.floating = null;
+    this.op = null;
+    this.renderFloat();
+    this.onChange();
+    this.updateHint();
+  }
+
+  /** Esc: cancel whatever is in progress, else clear the selection. */
+  escape() {
+    if (this.floating) return this.cancelFloat();
+    if (this.op) { this.cancelOp(); this.updateHint(); return; }
+    if (this.doc.selection.size) this.selectNone();
+  }
+
+  enter() {
+    if (this.floating) this.commitFloat();
+    else if (this.op?.kind === 'box' && this.op.phase === 'height') this.commitBox();
+  }
+
+  get busy() {
+    return !!this.floating || !!this.op;
+  }
+}

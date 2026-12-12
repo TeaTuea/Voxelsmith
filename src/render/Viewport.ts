@@ -1,0 +1,504 @@
+import * as THREE from 'three';
+import type { VoxDocument } from '../core/Document';
+import type { Box, Vec3 } from '../core/VoxelGrid';
+import { VoxelGrid } from '../core/VoxelGrid';
+import { buildChunkArrays, buildGridArrays, meshAll as meshAllQuads, type MeshArrays } from './Mesher';
+import { OrbitCamera } from './OrbitCamera';
+
+export interface Hit {
+  /** the solid cell that was hit (or the cell just below the ground plane) */
+  pos: Vec3;
+  normal: Vec3;
+  /** palette index of the hit voxel, 0 for the ground plane */
+  voxel: number;
+  /** cell in front of the hit face (where a new voxel would go) */
+  place: Vec3;
+}
+
+export interface GhostVoxel {
+  x: number;
+  y: number;
+  z: number;
+  color: number; // 0xRRGGBB
+}
+
+/** Renders the document and does picking. Draws only when something changed. */
+export class Viewport {
+  renderer: THREE.WebGLRenderer;
+  scene = new THREE.Scene();
+  cam: OrbitCamera;
+  private chunkMeshes = new Map<string, THREE.Mesh>();
+  private material = new THREE.MeshLambertMaterial({ vertexColors: true });
+  private linearPalette = new Float32Array(256 * 3);
+  private grid: THREE.Group = new THREE.Group();
+  private boundsBox: THREE.LineSegments;
+  private cursor: THREE.LineSegments;
+  private ghost: THREE.Mesh;
+  private ghostMat = new THREE.MeshLambertMaterial({ vertexColors: true, transparent: true, opacity: 0.6, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1 });
+  private selMesh: THREE.Mesh;
+  private selMat = new THREE.MeshBasicMaterial({ color: 0x4da3ff, transparent: true, opacity: 0.4, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+  private selEdges: THREE.LineSegments;
+  private mirrorPlanes: THREE.Mesh[] = [];
+  private previewBox: THREE.Mesh;
+  private previewEdges: THREE.LineSegments;
+  private needsRender = true;
+  private raycaster = new THREE.Raycaster();
+  groundY = 0;
+  showGrid = true;
+
+  constructor(public canvas: HTMLCanvasElement, public doc: VoxDocument) {
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+    this.renderer.setPixelRatio(window.devicePixelRatio);
+    this.scene.background = new THREE.Color(0x24262b);
+
+    this.cam = new OrbitCamera(canvas, () => this.requestRender());
+
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x50545e, 0.95);
+    this.scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xffffff, 2.1);
+    sun.position.set(0.35, 1, 0.55);
+    this.scene.add(sun);
+    const fill = new THREE.DirectionalLight(0xffffff, 0.35);
+    fill.position.set(-0.6, 0.3, -0.8);
+    this.scene.add(fill);
+
+    this.scene.add(this.grid);
+
+    const boxGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
+    this.boundsBox = new THREE.LineSegments(
+      boxGeo,
+      new THREE.LineBasicMaterial({ color: 0x7aa2ff, transparent: true, opacity: 0.45 }),
+    );
+    this.scene.add(this.boundsBox);
+
+    this.cursor = new THREE.LineSegments(
+      new THREE.EdgesGeometry(new THREE.BoxGeometry(1.02, 1.02, 1.02)),
+      new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true }),
+    );
+    this.cursor.renderOrder = 10;
+    this.cursor.visible = false;
+    this.scene.add(this.cursor);
+
+    this.ghost = new THREE.Mesh(new THREE.BufferGeometry(), this.ghostMat);
+    this.ghost.renderOrder = 5;
+    this.ghost.frustumCulled = false;
+    this.scene.add(this.ghost);
+    this.selMesh = new THREE.Mesh(new THREE.BufferGeometry(), this.selMat);
+    this.selMesh.renderOrder = 4;
+    this.selMesh.frustumCulled = false;
+    this.scene.add(this.selMesh);
+    this.selEdges = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0x9fd0ff, transparent: true, opacity: 0.9 }));
+    this.selEdges.frustumCulled = false;
+    this.scene.add(this.selEdges);
+
+    const pgeo = new THREE.BoxGeometry(1, 1, 1);
+    pgeo.translate(0.5, 0.5, 0.5);
+    this.previewBox = new THREE.Mesh(
+      pgeo,
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.35, depthWrite: false }),
+    );
+    this.previewBox.renderOrder = 6;
+    this.previewBox.visible = false;
+    this.scene.add(this.previewBox);
+    this.previewEdges = new THREE.LineSegments(
+      new THREE.EdgesGeometry(pgeo),
+      new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true, opacity: 0.9 }),
+    );
+    this.previewEdges.renderOrder = 11;
+    this.previewEdges.visible = false;
+    this.scene.add(this.previewEdges);
+
+    for (let a = 0; a < 3; a++) {
+      const m = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({
+          color: [0xff5566, 0x66dd77, 0x5599ff][a],
+          transparent: true,
+          opacity: 0.12,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      m.visible = false;
+      this.mirrorPlanes.push(m);
+      this.scene.add(m);
+    }
+
+    this.updatePalette();
+    this.rebuildGrid();
+    this.resize();
+    new ResizeObserver(() => this.resize()).observe(canvas.parentElement!);
+    const loop = () => {
+      requestAnimationFrame(loop);
+      this.frame();
+    };
+    loop();
+  }
+
+  requestRender() {
+    this.needsRender = true;
+  }
+
+  resize() {
+    const p = this.canvas.parentElement!;
+    const w = p.clientWidth, h = p.clientHeight;
+    this.renderer.setSize(w, h, false);
+    this.cam.setAspect(w / Math.max(1, h));
+    this.requestRender();
+  }
+
+  updatePalette() {
+    const c = new THREE.Color();
+    for (let i = 0; i < 256; i++) {
+      c.setHex(this.doc.palette.get(i), THREE.SRGBColorSpace);
+      this.linearPalette[i * 3] = c.r;
+      this.linearPalette[i * 3 + 1] = c.g;
+      this.linearPalette[i * 3 + 2] = c.b;
+    }
+  }
+
+  /** Rebuild meshes for chunks that changed. */
+  syncMeshes() {
+    const grid = this.doc.grid;
+    if (grid.dirty.size === 0) return;
+    for (const key of grid.dirty) {
+      const old = this.chunkMeshes.get(key);
+      if (old) {
+        old.geometry.dispose();
+        this.scene.remove(old);
+        this.chunkMeshes.delete(key);
+      }
+      const c = grid.chunks.get(key);
+      if (!c) continue;
+      const a = buildChunkArrays(grid, c, this.linearPalette);
+      if (a.indices.length === 0) continue;
+      const mesh = new THREE.Mesh(arraysToGeometry(a), this.material);
+      this.chunkMeshes.set(key, mesh);
+      this.scene.add(mesh);
+    }
+    grid.dirty.clear();
+    this.requestRender();
+  }
+
+  /** Ground grid sized around the model. */
+  rebuildGrid() {
+    this.grid.clear();
+    if (!this.showGrid) { this.requestRender(); return; }
+    const b = this.doc.bounds.box();
+    const pad = 8;
+    let x0 = -16, x1 = 16, z0 = -16, z1 = 16;
+    if (b) {
+      x0 = Math.min(x0, b.min[0] - pad); x1 = Math.max(x1, b.max[0] + 1 + pad);
+      z0 = Math.min(z0, b.min[2] - pad); z1 = Math.max(z1, b.max[2] + 1 + pad);
+    }
+    // snap to multiples of 8 so the grid doesn't jitter while editing
+    x0 = Math.floor(x0 / 8) * 8; z0 = Math.floor(z0 / 8) * 8;
+    x1 = Math.ceil(x1 / 8) * 8; z1 = Math.ceil(z1 / 8) * 8;
+    const y = this.groundY;
+    const minor: number[] = [], major: number[] = [];
+    for (let x = x0; x <= x1; x++) (x % 8 === 0 ? major : minor).push(x, y, z0, x, y, z1);
+    for (let z = z0; z <= z1; z++) (z % 8 === 0 ? major : minor).push(x0, y, z, x1, y, z);
+    const mk = (arr: number[], color: number, opacity: number) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+      return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+    };
+    this.grid.add(mk(minor, 0x9aa3b5, 0.12));
+    this.grid.add(mk(major, 0x9aa3b5, 0.28));
+    // axis lines through origin
+    this.grid.add(mk([x0, y + 0.001, 0, x1, y + 0.001, 0], 0xff5566, 0.6));
+    this.grid.add(mk([0, y + 0.001, z0, 0, y + 0.001, z1], 0x5599ff, 0.6));
+    this.requestRender();
+  }
+
+  updateBounds() {
+    const b = this.doc.bounds.box();
+    if (!b) {
+      this.boundsBox.visible = false;
+    } else {
+      this.boundsBox.visible = true;
+      const sx = b.max[0] - b.min[0] + 1, sy = b.max[1] - b.min[1] + 1, sz = b.max[2] - b.min[2] + 1;
+      this.boundsBox.scale.set(sx, sy, sz);
+      this.boundsBox.position.set(b.min[0] + sx / 2, b.min[1] + sy / 2, b.min[2] + sz / 2);
+      (this.boundsBox.material as THREE.LineBasicMaterial).color.setHex(
+        this.doc.bounds.mode === 'manual' ? 0xffb347 : 0x7aa2ff,
+      );
+    }
+    const gy = this.doc.bounds.mode === 'manual' ? this.doc.bounds.min[1] : 0;
+    if (gy !== this.groundY) this.groundY = gy;
+    this.rebuildGrid();
+  }
+
+  setCursor(pos: Vec3 | null, color = 0xffffff) {
+    if (!pos) {
+      this.cursor.visible = false;
+    } else {
+      this.cursor.visible = true;
+      this.cursor.position.set(pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5);
+      (this.cursor.material as THREE.LineBasicMaterial).color.setHex(color);
+    }
+    this.requestRender();
+  }
+
+  /** Translucent box preview spanning cells min..max (inclusive). */
+  setPreviewBox(min: Vec3 | null, max?: Vec3, color = 0xffffff, edgeColor = 0xffffff, fillOpacity = 0.35) {
+    if (!min || !max) {
+      this.previewBox.visible = this.previewEdges.visible = false;
+    } else {
+      const lo = [Math.min(min[0], max[0]), Math.min(min[1], max[1]), Math.min(min[2], max[2])];
+      const hi = [Math.max(min[0], max[0]) + 1, Math.max(min[1], max[1]) + 1, Math.max(min[2], max[2]) + 1];
+      for (const m of [this.previewBox, this.previewEdges]) {
+        m.visible = true;
+        m.position.set(lo[0], lo[1], lo[2]);
+        m.scale.set(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
+      }
+      (this.previewBox.material as THREE.MeshBasicMaterial).color.setHex(color);
+      (this.previewBox.material as THREE.MeshBasicMaterial).opacity = fillOpacity;
+      this.previewBox.visible = fillOpacity > 0;
+      (this.previewEdges.material as THREE.LineBasicMaterial).color.setHex(edgeColor);
+    }
+    this.requestRender();
+  }
+
+  /**
+   * Translucent preview voxels, meshed like the model. Coordinates are local:
+   * call moveGhost() to position them (cheap, for dragging a paste around).
+   */
+  setGhost(voxels: GhostVoxel[], opacity = 0.6) {
+    this.ghost.geometry.dispose();
+    this.ghost.position.set(0, 0, 0);
+    if (voxels.length === 0) {
+      this.ghost.geometry = new THREE.BufferGeometry();
+      this.requestRender();
+      return;
+    }
+    const g = new VoxelGrid();
+    const colorIdx = new Map<number, number>();
+    const lin = new Float32Array(256 * 3);
+    const c = new THREE.Color();
+    for (const v of voxels) {
+      let i = colorIdx.get(v.color);
+      if (i === undefined) {
+        i = colorIdx.size < 255 ? colorIdx.size + 1 : 255;
+        colorIdx.set(v.color, i);
+        c.setHex(v.color, THREE.SRGBColorSpace);
+        lin[i * 3] = c.r; lin[i * 3 + 1] = c.g; lin[i * 3 + 2] = c.b;
+      }
+      g.set(v.x, v.y, v.z, i);
+    }
+    this.ghost.geometry = arraysToGeometry(buildGridArrays(g, lin, true));
+    this.ghostMat.opacity = opacity;
+    this.requestRender();
+  }
+
+  moveGhost(offset: Vec3) {
+    this.ghost.position.set(offset[0], offset[1], offset[2]);
+    this.requestRender();
+  }
+
+  updateSelection() {
+    const coords = this.doc.selectedCoords();
+    this.selMesh.geometry.dispose();
+    this.selEdges.geometry.dispose();
+    const g = new VoxelGrid();
+    for (const [x, y, z] of coords) g.set(x, y, z, 1);
+    const lin = new Float32Array(256 * 3).fill(1);
+    const a = buildGridArrays(g, lin, false);
+    this.selMesh.geometry = arraysToGeometry(a);
+    // outline every merged face so the selection reads clearly
+    const lines: number[] = [];
+    meshAllQuads(g, (q) => {
+      for (let k = 0; k < 4; k++) {
+        const p = q.v[k], n = q.v[(k + 1) % 4];
+        const o = 0.004 * q.sign;
+        const off = [0, 0, 0]; off[q.axis] = o;
+        lines.push(p[0] + off[0], p[1] + off[1], p[2] + off[2], n[0] + off[0], n[1] + off[1], n[2] + off[2]);
+      }
+    });
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.Float32BufferAttribute(lines, 3));
+    this.selEdges.geometry = lg;
+    this.requestRender();
+  }
+
+  /** pivot: mirror plane position per axis; enabled per axis. */
+  setMirror(enabled: [boolean, boolean, boolean], pivot: Vec3) {
+    const b = this.doc.bounds.box();
+    const size = b ? Math.max(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) + 12 : 40;
+    const c = b
+      ? [(b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2]
+      : [0, size / 4, 0];
+    for (let a = 0; a < 3; a++) {
+      const p = this.mirrorPlanes[a];
+      p.visible = enabled[a];
+      p.scale.set(size, size, 1);
+      p.position.set(c[0], c[1], c[2]);
+      p.position.setComponent(a, pivot[a]);
+      p.rotation.set(0, 0, 0);
+      if (a === 0) p.rotation.y = Math.PI / 2;
+      if (a === 1) p.rotation.x = Math.PI / 2;
+    }
+    this.requestRender();
+  }
+
+  renderNow() {
+    this.syncMeshes();
+    this.cam.update();
+    this.needsRender = false;
+    this.renderer.render(this.scene, this.cam.camera);
+  }
+
+  private frame() {
+    this.syncMeshes();
+    if (this.cam.update()) this.needsRender = true;
+    if (!this.needsRender) return;
+    this.needsRender = false;
+    this.renderer.render(this.scene, this.cam.camera);
+  }
+
+  // ---------------- picking ----------------
+
+  ray(clientX: number, clientY: number) {
+    const r = this.canvas.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.cam.camera);
+    return this.raycaster.ray.clone();
+  }
+
+  /** Voxel-accurate ray cast (DDA). Falls back to the ground plane. */
+  pick(clientX: number, clientY: number, groundFallback = true): Hit | null {
+    const ray = this.ray(clientX, clientY);
+    const hit = this.castRay(ray);
+    if (hit) return hit;
+    if (!groundFallback) return null;
+    return this.pickGround(ray);
+  }
+
+  pickGround(ray: THREE.Ray): Hit | null {
+    const gy = this.groundY;
+    if (Math.abs(ray.direction.y) < 1e-6) return null;
+    const t = (gy - ray.origin.y) / ray.direction.y;
+    if (t <= 0) return null;
+    const p = ray.origin.clone().addScaledVector(ray.direction, t);
+    const x = Math.floor(p.x), z = Math.floor(p.z);
+    const up = ray.direction.y < 0;
+    return {
+      pos: [x, up ? gy - 1 : gy, z],
+      normal: [0, up ? 1 : -1, 0],
+      voxel: 0,
+      place: [x, up ? gy : gy - 1, z],
+    };
+  }
+
+  castRay(ray: THREE.Ray): Hit | null {
+    const grid = this.doc.grid;
+    const b = grid.bounds();
+    if (!b) return null;
+    const box = new THREE.Box3(
+      new THREE.Vector3(b.min[0], b.min[1], b.min[2]),
+      new THREE.Vector3(b.max[0] + 1, b.max[1] + 1, b.max[2] + 1),
+    );
+    let tStart = 0;
+    if (!box.containsPoint(ray.origin)) {
+      const p = ray.intersectBox(box, new THREE.Vector3());
+      if (!p) return null;
+      tStart = p.distanceTo(ray.origin);
+    }
+    const o = ray.origin.clone().addScaledVector(ray.direction, tStart + 1e-4);
+    const d = ray.direction;
+    let x = Math.floor(o.x), y = Math.floor(o.y), z = Math.floor(o.z);
+    const sx = d.x > 0 ? 1 : -1, sy = d.y > 0 ? 1 : -1, sz = d.z > 0 ? 1 : -1;
+    const tdx = Math.abs(1 / d.x), tdy = Math.abs(1 / d.y), tdz = Math.abs(1 / d.z);
+    let tmx = (d.x > 0 ? x + 1 - o.x : o.x - x) * tdx;
+    let tmy = (d.y > 0 ? y + 1 - o.y : o.y - y) * tdy;
+    let tmz = (d.z > 0 ? z + 1 - o.z : o.z - z) * tdz;
+    let normal: Vec3 = [0, 0, 0];
+    // initial normal: which face of the box we entered through
+    if (tStart > 0) {
+      const ex = Math.abs(o.x - box.min.x) < 1e-3 || Math.abs(o.x - box.max.x) < 1e-3;
+      const ey = Math.abs(o.y - box.min.y) < 1e-3 || Math.abs(o.y - box.max.y) < 1e-3;
+      if (ex) normal = [-sx, 0, 0];
+      else if (ey) normal = [0, -sy, 0];
+      else normal = [0, 0, -sz];
+    }
+    const maxSteps = (b.max[0] - b.min[0] + b.max[1] - b.min[1] + b.max[2] - b.min[2]) + 8;
+    for (let i = 0; i < maxSteps; i++) {
+      if (x < b.min[0] - 1 || x > b.max[0] + 1 || y < b.min[1] - 1 || y > b.max[1] + 1 || z < b.min[2] - 1 || z > b.max[2] + 1) break;
+      const v = grid.get(x, y, z);
+      if (v) {
+        return { pos: [x, y, z], normal, voxel: v, place: [x + normal[0], y + normal[1], z + normal[2]] };
+      }
+      if (tmx < tmy && tmx < tmz) { x += sx; tmx += tdx; normal = [-sx, 0, 0]; }
+      else if (tmy < tmz) { y += sy; tmy += tdy; normal = [0, -sy, 0]; }
+      else { z += sz; tmz += tdz; normal = [0, 0, -sz]; }
+    }
+    return null;
+  }
+
+  /** Intersect the mouse ray with the plane `axis = value` (world units). */
+  rayPlane(clientX: number, clientY: number, axis: number, value: number): THREE.Vector3 | null {
+    const ray = this.ray(clientX, clientY);
+    const dn = ray.direction.getComponent(axis);
+    if (Math.abs(dn) < 1e-6) return null;
+    const t = (value - ray.origin.getComponent(axis)) / dn;
+    if (t <= 0) return null;
+    return ray.origin.clone().addScaledVector(ray.direction, t);
+  }
+
+  /**
+   * Distance along `axis` from point `origin` to the point on that axis line
+   * closest to the mouse ray (used for dragging heights).
+   */
+  rayAxisParam(clientX: number, clientY: number, origin: THREE.Vector3, axis: number): number {
+    const ray = this.ray(clientX, clientY);
+    const u = new THREE.Vector3().setComponent(axis, 1);
+    const w0 = origin.clone().sub(ray.origin);
+    const a = 1, b = u.dot(ray.direction), c = ray.direction.dot(ray.direction);
+    const d = u.dot(w0), e = ray.direction.dot(w0);
+    const den = a * c - b * b;
+    if (Math.abs(den) < 1e-6) return 0;
+    return (b * e - c * d) / den;
+  }
+
+  /** Project a world point to client coordinates. */
+  project(x: number, y: number, z: number, out: { x: number; y: number }, rect: DOMRect) {
+    const v = new THREE.Vector3(x, y, z).project(this.cam.camera);
+    out.x = rect.left + ((v.x + 1) / 2) * rect.width;
+    out.y = rect.top + ((1 - v.y) / 2) * rect.height;
+    return v.z < 1;
+  }
+
+  frameBox(b: Box | null) {
+    if (!b) {
+      this.cam.frame(new THREE.Vector3(0, 4, 0), 16);
+      return;
+    }
+    const c = new THREE.Vector3((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2);
+    const r = Math.hypot(b.max[0] - b.min[0] + 1, b.max[1] - b.min[1] + 1, b.max[2] - b.min[2] + 1) / 2;
+    this.cam.frame(c, Math.max(r, 4));
+  }
+
+  screenshot(): string {
+    this.renderer.render(this.scene, this.cam.camera);
+    return this.canvas.toDataURL('image/png');
+  }
+
+  /** Temporarily hide helpers (grid, cursor, bounds) e.g. for clean renders. */
+  setHelpersVisible(v: boolean) {
+    this.grid.visible = v;
+    this.boundsBox.visible = v && !!this.doc.bounds.box();
+    this.cursor.visible = v && this.cursor.visible;
+    this.requestRender();
+  }
+}
+
+function arraysToGeometry(a: MeshArrays) {
+  const g = new THREE.BufferGeometry();
+  if (!a.indices.length) return g;
+  g.setAttribute('position', new THREE.BufferAttribute(a.positions, 3));
+  g.setAttribute('normal', new THREE.BufferAttribute(a.normals, 3));
+  g.setAttribute('color', new THREE.BufferAttribute(a.colors, 3));
+  g.setIndex(new THREE.BufferAttribute(a.indices, 1));
+  g.computeBoundingSphere();
+  return g;
+}

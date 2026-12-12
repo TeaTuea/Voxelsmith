@@ -1,0 +1,200 @@
+import { Bounds, type BoundsState } from './Bounds';
+import { FnCommand, History, VoxelEdit } from './History';
+import { Palette } from './Palette';
+import { VoxelGrid, type Vec3 } from './VoxelGrid';
+
+export type ChangeKind = 'voxels' | 'palette' | 'bounds' | 'history' | 'selection' | 'file';
+
+/** One open model: voxels, palette, size box, undo history and selection. */
+export class VoxDocument {
+  grid = new VoxelGrid();
+  palette = new Palette();
+  bounds = new Bounds(this.grid);
+  history = new History();
+  selection = new Set<string>();
+  filePath: string | null = null;
+  /** native-format path used for Ctrl+S (null if the file was imported, e.g. .vox) */
+  savePath: string | null = null;
+  private listeners = new Set<(k: ChangeKind) => void>();
+  private edit: VoxelEdit | null = null;
+
+  constructor() {
+    this.history.onChange = () => this.emit('history');
+  }
+
+  on(fn: (k: ChangeKind) => void) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  emit(k: ChangeKind) {
+    for (const l of this.listeners) l(k);
+  }
+
+  // ---- voxel editing (batched into one undo step) ----
+  begin(label: string) {
+    if (this.edit) this.end();
+    this.edit = new VoxelEdit(label, this.grid);
+  }
+
+  get editing() {
+    return this.edit !== null;
+  }
+
+  /** Set a voxel inside the current edit. Returns false if outside a manual size box. */
+  set(x: number, y: number, z: number, v: number, ignoreBounds = false): boolean {
+    if (!ignoreBounds && v !== 0 && !this.bounds.allows(x, y, z)) return false;
+    const auto = !this.edit;
+    if (auto) this.begin('Edit');
+    const before = this.grid.set(x, y, z, v);
+    if (before !== v) this.edit!.record(x, y, z, before, v);
+    if (auto) this.end();
+    else this.emit('voxels');
+    return true;
+  }
+
+  get(x: number, y: number, z: number) {
+    return this.grid.get(x, y, z);
+  }
+
+  end() {
+    const e = this.edit;
+    this.edit = null;
+    if (!e) return;
+    e.compact();
+    if (e.size > 0) {
+      this.history.push(e);
+      this.emit('voxels');
+    }
+  }
+
+  /** Abort the current edit and restore what it changed. */
+  cancel() {
+    const e = this.edit;
+    this.edit = null;
+    if (!e) return;
+    e.undo();
+    this.emit('voxels');
+  }
+
+  undo() {
+    this.end();
+    this.colorMergeOpen = false;
+    if (this.history.undo()) this.emitAll();
+  }
+  redo() {
+    this.end();
+    this.colorMergeOpen = false;
+    if (this.history.redo()) this.emitAll();
+  }
+  gotoHistory(n: number) {
+    this.end();
+    this.history.goto(n);
+    this.emitAll();
+  }
+
+  emitAll() {
+    this.emit('voxels');
+    this.emit('palette');
+    this.emit('bounds');
+    this.emit('selection');
+  }
+
+  // ---- palette ----
+  /** while true, further edits of the same swatch merge into the last undo step */
+  private colorMergeOpen = false;
+  /** call when the user finishes picking a colour (picker closed / change event) */
+  sealColorEdit() {
+    this.colorMergeOpen = false;
+  }
+
+  setColor(i: number, c: number, label = 'Change colour') {
+    const before = this.palette.colors[i];
+    if (before === c) return;
+    const last = this.history.stack[this.history.index - 1] as FnCommand & { _palIdx?: number; _after?: number };
+    // merge rapid edits to the same swatch (dragging a colour picker) into one step
+    if (last && last._palIdx === i && this.history.index === this.history.stack.length && this.colorMergeOpen) {
+      last._after = c;
+      this.palette.colors[i] = c;
+      this.grid.markAllDirty();
+      this.emit('palette');
+      return;
+    }
+    const cmd = new FnCommand(
+      label,
+      () => { this.palette.colors[i] = cmd._after!; this.grid.markAllDirty(); },
+      () => { this.palette.colors[i] = before; this.grid.markAllDirty(); },
+    ) as FnCommand & { _palIdx?: number; _after?: number };
+    cmd._palIdx = i;
+    cmd._after = c;
+    this.history.exec(cmd);
+    this.colorMergeOpen = true;
+    this.emit('palette');
+  }
+
+  /** Swap/replace whole palette (and optionally remap voxels) as one undo step. */
+  replacePalette(colors: number[], label: string, remap?: Uint8Array) {
+    const before = this.palette.colors.slice();
+    const after = colors.slice();
+    let edit: VoxelEdit | null = null;
+    if (remap) {
+      edit = new VoxelEdit(label, this.grid);
+      const ch: [number, number, number, number][] = [];
+      this.grid.forEach((x, y, z, v) => { if (remap[v] !== v) ch.push([x, y, z, v]); });
+      for (const [x, y, z, v] of ch) { this.grid.set(x, y, z, remap[v]); edit.record(x, y, z, v, remap[v]); }
+    }
+    const e = edit;
+    const cmd = new FnCommand(
+      label,
+      () => { this.palette.colors = after.slice(); if (e) e.redo(); this.grid.markAllDirty(); },
+      () => { this.palette.colors = before.slice(); if (e) e.undo(); this.grid.markAllDirty(); },
+    );
+    this.palette.colors = after.slice();
+    this.grid.markAllDirty();
+    this.history.push(cmd);
+    this.emit('palette');
+    this.emit('voxels');
+  }
+
+  // ---- bounds ----
+  setBounds(apply: () => void, label: string) {
+    const before = this.bounds.state();
+    apply();
+    const after = this.bounds.state();
+    if (JSON.stringify(before) === JSON.stringify(after)) return;
+    this.history.push(
+      new FnCommand(label, () => this.bounds.setState(after), () => this.bounds.setState(before)),
+    );
+    this.emit('bounds');
+  }
+
+  // ---- selection ----
+  setSelection(keys: Iterable<string>) {
+    this.selection = new Set(keys);
+    this.emit('selection');
+  }
+
+  selectedCoords(): Vec3[] {
+    const out: Vec3[] = [];
+    for (const k of this.selection) {
+      const p = k.split(',');
+      const x = +p[0], y = +p[1], z = +p[2];
+      if (this.grid.get(x, y, z)) out.push([x, y, z]);
+    }
+    return out;
+  }
+
+  /** Replace everything (used by open/new). */
+  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState) {
+    this.grid.clear();
+    grid.forEach((x, y, z, v) => this.grid.set(x, y, z, v));
+    this.palette = palette;
+    if (bounds) this.bounds.setState(bounds);
+    else this.bounds.mode = 'auto';
+    this.selection.clear();
+    this.history.clear();
+    this.grid.markAllDirty();
+    this.emitAll();
+    this.emit('file');
+  }
+}
+

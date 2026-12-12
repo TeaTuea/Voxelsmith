@@ -1,0 +1,292 @@
+import { Palette } from '../core/Palette';
+import { VoxelGrid } from '../core/VoxelGrid';
+import { BinReader, BinWriter } from './bin';
+
+/**
+ * Reader/writer for the .vox voxel format (chunked RIFF-style, Z-up).
+ * Our space is Y-up: vox (x, y, z) <-> ours (x, z, -y-1).
+ * Models larger than 256 on any axis are written as several 256³ tiles placed
+ * with transform nodes, so the whole model survives the round trip.
+ */
+
+const toOurs = (x: number, y: number, z: number): [number, number, number] => [x, z, -y - 1];
+const toVox = (x: number, y: number, z: number): [number, number, number] => [x, -z - 1, y];
+
+interface Model { size: [number, number, number]; xyzi: Uint8Array }
+interface Node { type: 'TRN' | 'GRP' | 'SHP'; attrs: Record<string, string>; child?: number; children?: number[]; models?: number[]; frame?: Record<string, string> }
+
+function readString(r: BinReader) {
+  const n = r.i32();
+  return new TextDecoder().decode(r.bytes(n));
+}
+function readDict(r: BinReader) {
+  const n = r.i32();
+  const d: Record<string, string> = {};
+  for (let i = 0; i < n; i++) {
+    const k = readString(r);
+    d[k] = readString(r);
+  }
+  return d;
+}
+
+/** 3×3 rotation from the packed byte: rows as [index, sign]. */
+function decodeRotation(b: number): number[][] {
+  const i0 = b & 3, i1 = (b >> 2) & 3, i2 = 3 - i0 - i1;
+  const s = [(b >> 4) & 1 ? -1 : 1, (b >> 5) & 1 ? -1 : 1, (b >> 6) & 1 ? -1 : 1];
+  const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  m[0][i0] = s[0];
+  m[1][i1] = s[1];
+  m[2][i2] = s[2];
+  return m;
+}
+
+function mul(a: number[][], b: number[][]) {
+  return a.map((row) => [0, 1, 2].map((j) => row[0] * b[0][j] + row[1] * b[1][j] + row[2] * b[2][j]));
+}
+const IDENT = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+
+export interface VoxReadResult {
+  grid: VoxelGrid;
+  palette: Palette;
+  models: number;
+}
+
+export function readVox(data: Uint8Array): VoxReadResult {
+  const r = new BinReader(data);
+  if (r.ascii(4) !== 'VOX ') throw new Error('Not a .vox file');
+  r.i32(); // version
+  const models: Model[] = [];
+  const nodes = new Map<number, Node>();
+  let palette: Palette | null = null;
+  let pendingSize: [number, number, number] | null = null;
+
+  const readChunk = (end: number) => {
+    while (r.pos < end && r.left >= 12) {
+      const id = r.ascii(4);
+      const contentSize = r.i32();
+      const childSize = r.i32();
+      const contentEnd = r.pos + contentSize;
+      if (id === 'MAIN') {
+        r.pos = contentEnd;
+        readChunk(r.pos + childSize);
+        continue;
+      }
+      if (id === 'SIZE') {
+        pendingSize = [r.i32(), r.i32(), r.i32()];
+      } else if (id === 'XYZI') {
+        const n = r.i32();
+        const xyzi = r.bytes(n * 4).slice();
+        models.push({ size: pendingSize ?? [256, 256, 256], xyzi });
+        pendingSize = null;
+      } else if (id === 'RGBA') {
+        const colors = [0];
+        for (let i = 0; i < 255; i++) {
+          const R = r.u8(), G = r.u8(), B = r.u8();
+          r.u8();
+          colors.push((R << 16) | (G << 8) | B);
+        }
+        palette = new Palette(colors);
+      } else if (id === 'nTRN') {
+        const nid = r.i32();
+        const attrs = readDict(r);
+        const child = r.i32();
+        r.i32(); // reserved
+        r.i32(); // layer
+        const nf = r.i32();
+        let frame: Record<string, string> = {};
+        for (let i = 0; i < nf; i++) {
+          const f = readDict(r);
+          if (i === 0) frame = f;
+        }
+        nodes.set(nid, { type: 'TRN', attrs, child, frame });
+      } else if (id === 'nGRP') {
+        const nid = r.i32();
+        const attrs = readDict(r);
+        const n = r.i32();
+        const children: number[] = [];
+        for (let i = 0; i < n; i++) children.push(r.i32());
+        nodes.set(nid, { type: 'GRP', attrs, children });
+      } else if (id === 'nSHP') {
+        const nid = r.i32();
+        const attrs = readDict(r);
+        const n = r.i32();
+        const ms: number[] = [];
+        for (let i = 0; i < n; i++) {
+          ms.push(r.i32());
+          readDict(r);
+        }
+        nodes.set(nid, { type: 'SHP', attrs, models: ms });
+      }
+      r.pos = contentEnd + childSize;
+    }
+  };
+  readChunk(data.length);
+
+  const pal = palette ?? new Palette(defaultVoxPalette());
+  const grid = new VoxelGrid();
+
+  const place = (m: Model, rot: number[][], t: number[]) => {
+    const px = Math.floor(m.size[0] / 2), py = Math.floor(m.size[1] / 2), pz = Math.floor(m.size[2] / 2);
+    const d = m.xyzi;
+    for (let i = 0; i < d.length; i += 4) {
+      const c = d[i + 3];
+      if (!c) continue;
+      const lx = d[i] - px, ly = d[i + 1] - py, lz = d[i + 2] - pz;
+      const wx = t[0] + rot[0][0] * lx + rot[0][1] * ly + rot[0][2] * lz;
+      const wy = t[1] + rot[1][0] * lx + rot[1][1] * ly + rot[1][2] * lz;
+      const wz = t[2] + rot[2][0] * lx + rot[2][1] * ly + rot[2][2] * lz;
+      const [x, y, z] = toOurs(wx, wy, wz);
+      grid.set(x, y, z, c);
+    }
+  };
+
+  if (nodes.size > 0 && nodes.has(0)) {
+    const visit = (id: number, rot: number[][], t: number[], depth: number) => {
+      const n = nodes.get(id);
+      if (!n || depth > 64) return;
+      if (n.type === 'TRN') {
+        if (n.attrs['_hidden'] === '1') return;
+        const f = n.frame ?? {};
+        const lt = (f['_t'] ?? '0 0 0').split(/\s+/).map(Number);
+        const lr = f['_r'] !== undefined ? decodeRotation(+f['_r']) : IDENT;
+        const nt = [
+          t[0] + rot[0][0] * lt[0] + rot[0][1] * lt[1] + rot[0][2] * lt[2],
+          t[1] + rot[1][0] * lt[0] + rot[1][1] * lt[1] + rot[1][2] * lt[2],
+          t[2] + rot[2][0] * lt[0] + rot[2][1] * lt[1] + rot[2][2] * lt[2],
+        ];
+        visit(n.child!, mul(rot, lr), nt, depth + 1);
+      } else if (n.type === 'GRP') {
+        for (const c of n.children!) visit(c, rot, t, depth + 1);
+      } else {
+        for (const mi of n.models!) if (models[mi]) place(models[mi], rot, t);
+      }
+    };
+    visit(0, IDENT, [0, 0, 0], 0);
+  } else {
+    // no scene graph: models sit at the origin with their corner at 0
+    for (const m of models) {
+      const d = m.xyzi;
+      for (let i = 0; i < d.length; i += 4) {
+        if (!d[i + 3]) continue;
+        const [x, y, z] = toOurs(d[i], d[i + 1], d[i + 2]);
+        grid.set(x, y, z, d[i + 3]);
+      }
+    }
+  }
+  return { grid, palette: pal, models: models.length };
+}
+
+function writeString(w: BinWriter, s: string) {
+  const b = new TextEncoder().encode(s);
+  w.i32(b.length);
+  w.bytes(b);
+}
+function writeDict(w: BinWriter, d: Record<string, string>) {
+  const keys = Object.keys(d);
+  w.i32(keys.length);
+  for (const k of keys) { writeString(w, k); writeString(w, d[k]); }
+}
+
+function chunk(w: BinWriter, id: string, content: (w: BinWriter) => void) {
+  w.ascii(id);
+  const sizeAt = w.pos;
+  w.i32(0);
+  w.i32(0);
+  const start = w.pos;
+  content(w);
+  w.setI32(sizeAt, w.pos - start);
+}
+
+export const VOX_TILE = 256;
+
+export function writeVox(grid: VoxelGrid, palette: Palette): Uint8Array {
+  // gather voxels in vox space, bucketed into 256³ tiles
+  const tiles = new Map<string, { origin: [number, number, number]; vox: number[]; min: number[]; max: number[] }>();
+  let gmin = [Infinity, Infinity, Infinity];
+  grid.forEach((x, y, z) => {
+    const v = toVox(x, y, z);
+    for (let a = 0; a < 3; a++) if (v[a] < gmin[a]) gmin[a] = v[a];
+  });
+  if (!isFinite(gmin[0])) gmin = [0, 0, 0];
+  grid.forEach((x, y, z, c) => {
+    const v = toVox(x, y, z);
+    const tx = Math.floor((v[0] - gmin[0]) / VOX_TILE), ty = Math.floor((v[1] - gmin[1]) / VOX_TILE), tz = Math.floor((v[2] - gmin[2]) / VOX_TILE);
+    const key = tx + ',' + ty + ',' + tz;
+    let t = tiles.get(key);
+    if (!t) {
+      t = { origin: [gmin[0] + tx * VOX_TILE, gmin[1] + ty * VOX_TILE, gmin[2] + tz * VOX_TILE], vox: [], min: [255, 255, 255], max: [0, 0, 0] };
+      tiles.set(key, t);
+    }
+    const l = [v[0] - t.origin[0], v[1] - t.origin[1], v[2] - t.origin[2]];
+    for (let a = 0; a < 3; a++) {
+      if (l[a] < t.min[a]) t.min[a] = l[a];
+      if (l[a] > t.max[a]) t.max[a] = l[a];
+    }
+    t.vox.push(l[0], l[1], l[2], c);
+  });
+  const list = [...tiles.values()];
+  if (list.length === 0) list.push({ origin: [0, 0, 0], vox: [], min: [0, 0, 0], max: [0, 0, 0] });
+
+  const w = new BinWriter();
+  w.ascii('VOX ');
+  w.i32(150);
+  w.ascii('MAIN');
+  w.i32(0);
+  const childAt = w.pos;
+  w.i32(0);
+  const childStart = w.pos;
+
+  const placements: [number, number, number][] = [];
+  for (const t of list) {
+    // shrink each model to its content so we don't waste space
+    const size: [number, number, number] = [t.max[0] - t.min[0] + 1, t.max[1] - t.min[1] + 1, t.max[2] - t.min[2] + 1];
+    chunk(w, 'SIZE', (w) => { w.i32(size[0]); w.i32(size[1]); w.i32(size[2]); });
+    chunk(w, 'XYZI', (w) => {
+      w.i32(t.vox.length / 4);
+      for (let i = 0; i < t.vox.length; i += 4) {
+        w.u8(t.vox[i] - t.min[0]); w.u8(t.vox[i + 1] - t.min[1]); w.u8(t.vox[i + 2] - t.min[2]); w.u8(t.vox[i + 3]);
+      }
+    });
+    const o = [t.origin[0] + t.min[0], t.origin[1] + t.min[1], t.origin[2] + t.min[2]];
+    placements.push([o[0] + Math.floor(size[0] / 2), o[1] + Math.floor(size[1] / 2), o[2] + Math.floor(size[2] / 2)]);
+  }
+
+  // scene graph: root TRN(0) -> GRP(1) -> [TRN -> SHP] per model
+  chunk(w, 'nTRN', (w) => {
+    w.i32(0); writeDict(w, {}); w.i32(1); w.i32(-1); w.i32(-1); w.i32(1); writeDict(w, {});
+  });
+  chunk(w, 'nGRP', (w) => {
+    w.i32(1); writeDict(w, {}); w.i32(list.length);
+    for (let i = 0; i < list.length; i++) w.i32(2 + i * 2);
+  });
+  for (let i = 0; i < list.length; i++) {
+    const p = placements[i];
+    chunk(w, 'nTRN', (w) => {
+      w.i32(2 + i * 2); writeDict(w, {}); w.i32(3 + i * 2); w.i32(-1); w.i32(0); w.i32(1);
+      writeDict(w, { _t: `${p[0]} ${p[1]} ${p[2]}` });
+    });
+    chunk(w, 'nSHP', (w) => {
+      w.i32(3 + i * 2); writeDict(w, {}); w.i32(1); w.i32(i); writeDict(w, {});
+    });
+  }
+  chunk(w, 'RGBA', (w) => {
+    for (let i = 1; i <= 256; i++) {
+      const c = i < 256 ? palette.get(i) : 0;
+      w.u8((c >> 16) & 255); w.u8((c >> 8) & 255); w.u8(c & 255); w.u8(255);
+    }
+  });
+  w.setI32(childAt, w.pos - childStart);
+  return w.result();
+}
+
+/** Fallback when a file has no RGBA chunk: a simple generated palette. */
+function defaultVoxPalette(): number[] {
+  const out = [0];
+  // 6x6x6 colour cube + greys, close to what files without a palette expect
+  for (let r = 5; r >= 0; r--) for (let g = 5; g >= 0; g--) for (let b = 5; b >= 0; b--) out.push(((r * 51) << 16) | ((g * 51) << 8) | (b * 51));
+  while (out.length < 256) {
+    const v = Math.round(((256 - out.length) / 40) * 255) & 255;
+    out.push((v << 16) | (v << 8) | v);
+  }
+  return out.slice(0, 256);
+}

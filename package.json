@@ -1,0 +1,64 @@
+{
+  "name": "voxelsmith",
+  "productName": "Voxelsmith",
+  "version": "0.1.0",
+  "description": "A voxel editor",
+  "main": "dist-electron/main.js",
+  "private": true,
+  "scripts": {
+    "build:electron": "esbuild electron/main.ts electron/preload.ts --bundle --platform=node --format=cjs --external:electron --outdir=dist-electron",
+    "build:renderer": "vite build",
+    "build": "npm run build:electron && npm run build:renderer",
+    "dev": "npm run build:electron && concurrently -k \"vite\" \"wait-on tcp:5173 && cross-env VITE_DEV_SERVER_URL=http://localhost:5173 electron .\"",
+    "start": "npm run build && electron .",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "dist:linux": "npm run build && electron-builder --linux AppImage",
+    "dist:win": "npm run build && electron-builder --win zip"
+  },
+  "build": {
+    "appId": "app.voxelsmith.editor",
+    "productName": "Voxelsmith",
+    "files": [
+      "dist/**",
+      "dist-electron/**",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "fileAssociations": [
+      {
+        "ext": "vsmith",
+        "name": "Voxelsmith Project"
+      },
+      {
+        "ext": "vox",
+        "name": "Voxel Model"
+      }
+    ],
+    "linux": {
+      "target": "AppImage",
+      "category": "Graphics"
+    },
+    "win": {
+      "target": "zip"
+    }
+  },
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/three": "^0.187.0",
+    "concurrently": "^10.1.0",
+    "cross-env": "^10.1.0",
+    "electron": "^45.7.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2",
+    "wait-on": "^9.5.1"
+  }
+}
