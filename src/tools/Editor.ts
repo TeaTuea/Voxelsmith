@@ -102,7 +102,7 @@ export class Editor {
       this.onHint(`Height ${this.op.height} · move to raise · click to place · Esc: cancel`);
       return;
     }
-    if (this.tool === 'select') { this.onHint('Drag: select · Shift: add · Alt+Shift: remove'); return; }
+    if (this.tool === 'select') { this.onHint('Drag a box · pull for depth · click · Shift: add · Alt+Shift: remove'); return; }
     if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour'); return; }
     const verb = { add: 'attach', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
@@ -305,7 +305,17 @@ export class Editor {
         if (h?.voxel) this.applySelection(this.floodSameColor(h.pos).map((p) => key(...p)), this.selMode(e));
         return;
       }
-      this.op = { kind: 'select', x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, mode: this.selMode(e) };
+      // box select: drag a rectangle on a surface, pull it for depth, click
+      const hs = this.vp.pick(e.clientX, e.clientY);
+      if (!hs) return;
+      const ts: Vec3 = hs.voxel ? [hs.pos[0], hs.pos[1], hs.pos[2]] : this.target(hs) ?? hs.pos;
+      const ax = this.axisOf(hs.normal);
+      this.op = {
+        kind: 'box', phase: 'rect', a: ts, b: ts, axis: ax, height: 1,
+        dir: hs.voxel ? -hs.normal[ax] : hs.normal[ax],
+        origin: new THREE.Vector3(), downX: e.clientX, downY: e.clientY, select: this.selMode(e),
+      };
+      this.previewOp();
       return;
     }
 
@@ -349,7 +359,7 @@ export class Editor {
   }
 
   private selMode(e: PointerEvent | KeyboardEvent): 'replace' | 'add' | 'sub' {
-    // like MagicaVoxel: Shift adds, Alt+Shift removes (Ctrl also removes)
+    // Shift adds, Alt+Shift removes (Ctrl also removes)
     if (e.shiftKey && e.altKey) return 'sub';
     return e.shiftKey ? 'add' : e.ctrlKey || e.metaKey ? 'sub' : 'replace';
   }

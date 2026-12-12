@@ -228,7 +228,7 @@ export class App {
       });
       this.el.palGrid.append(sw);
     }
-    // index 0 is "empty"; like MagicaVoxel it sits last so rows are 1-8, 9-16…
+    // index 0 is "empty"; it sits last so rows are 1-8, 9-16…
     this.el.palGrid.append(h('div', { class: 'sw empty', title: 'Empty' }));
     this.el.activeIdx = h('div', { class: 'active-idx' });
     const ib = (ico: string, title: string, fn: (e: MouseEvent) => void) => h('button', { class: 'ibtn', title, onclick: fn }, icon(ico));
@@ -297,7 +297,7 @@ export class App {
       body: h('div', { class: 'proj' }, this.el.projList),
     });
 
-    // ---- edit (collapsible sections, Magica-style)
+    // ---- edit (collapsible sections)
     const eb = (label: string, title: string, fn: (e: MouseEvent) => void) => h('button', { title, onclick: fn }, label);
     const ebi = (svg: string, title: string, fn: () => void) => h('button', { title, onclick: fn }, icon(svg));
     const openSecs: Record<string, boolean> = JSON.parse(localStorage.getItem('editSecs') || '{"Tool":true,"Rotate 90°":true,"Flip":true}');
@@ -542,7 +542,7 @@ export class App {
     this.refreshProjects();
   }
 
-  /** Magica-style tree: root folder, expandable sub-folders, model names. */
+  /** Tree: root folder, expandable sub-folders, model names. */
   private async refreshProjects() {
     if (!this.projectsDir) this.projectsDir = await this.api.projectsDefaultDir();
     this.projectsDir = this.projectsDir.replace(/[\\/]+$/, '');
@@ -1846,7 +1846,7 @@ export class App {
       }
       if (ed.floating && mod && k === 'r') { ed.rotateFloat(2); e.preventDefault(); return; }
 
-      // keys follow MagicaVoxel's hotkey.txt
+      // keymap
       if (mod) {
         switch (k) {
           case 'z': e.shiftKey ? this.redo() : this.undo(); break;

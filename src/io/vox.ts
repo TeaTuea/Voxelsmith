@@ -110,7 +110,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
           const types: Record<string, MatType> = { _diffuse: 'diffuse', _metal: 'metal', _glass: 'glass', _emit: 'emit', _media: 'diffuse' };
           const m = materials[mid];
           let t: MatType = types[d._type] ?? 'diffuse';
-          // "_metal" with no metalness is MagicaVoxel's plastic: render it as plain diffuse
+          // "_metal" with no metalness means plastic: render it as plain diffuse
           if (d._type === '_metal' && !(+(d._metal ?? 0) > 0)) t = 'diffuse';
           if (d._type === '_blend') t = +(d._trans ?? 0) > 0 ? 'glass' : +(d._metal ?? 0) > 0.5 ? 'metal' : 'diffuse';
           m.type = t;
@@ -158,7 +158,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
 
   let pal = palette ?? new Palette(defaultVoxPalette());
   const grid = new VoxelGrid();
-  // MagicaVoxel can show colours in a different order than it stores them (IMAP).
+  // A file can show colours in a different order than it stores them (IMAP).
   // Bring everything into display order so our palette looks the same as there.
   const remap = new Uint8Array(256).map((_, i) => i);
   if (imap) {
@@ -181,7 +181,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
     pal = new Palette(colors);
     materials.splice(0, 256, ...mats);
   }
-  // Magica lists row notes bottom row first
+  // row notes are stored bottom row first
   const notes = rawNotes.slice().reverse();
 
   const place = (m: Model, rot: number[][], t: number[]) => {
