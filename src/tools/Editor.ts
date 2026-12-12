@@ -94,23 +94,23 @@ export class Editor {
   updateHint() {
     if (this.floating) {
       this.onHint(this.floating.follow
-        ? 'Click to place · arrows / PgUp / PgDn nudge · R rotate · Esc cancel'
-        : 'Drag to move · arrows / PgUp / PgDn nudge · R rotate · Enter or click to place · G follow mouse · Esc cancel');
+        ? 'Click: place · Arrows/PgUp/PgDn: nudge · R: rotate · Esc: cancel'
+        : 'Drag: move · Arrows/PgUp/PgDn: nudge · R: rotate · Enter: place · Esc: cancel');
       return;
     }
     if (this.op?.kind === 'box' && this.op.phase === 'height') {
-      this.onHint(`Height ${this.op.height} — move the mouse to change it, click to confirm, Esc to cancel`);
+      this.onHint(`Height ${this.op.height} · click to confirm`);
       return;
     }
-    if (this.tool === 'select') { this.onHint('Drag a box to select · click a voxel · double-click selects connected · Shift adds · Ctrl removes'); return; }
-    if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour (Alt+click works in any tool)'); return; }
+    if (this.tool === 'select') { this.onHint('Drag: box select · Double-click: connected · Shift: add · Ctrl: remove'); return; }
+    if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour'); return; }
     const verb = { add: 'add', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
-      voxel: `Click or drag to ${verb} voxels (dragging stays on one layer)`,
-      box: `Drag (or click, then click again) to ${verb} a rectangle · hold Shift when finishing to give it height`,
-      line: `Drag (or click, then click again) to draw a line of voxels`,
-      face: this.action === 'paint' ? 'Click a surface to paint the whole flat face' : `Click a surface (drag to ${this.action === 'add' ? 'extrude' : 'dig'} several layers)`,
-      fill: this.action === 'add' ? 'Click to fill an enclosed flat area inside the model size' : `Click to ${verb} all connected voxels of the same colour`,
+      voxel: `Click or drag to ${verb}`,
+      box: `Drag or click two corners · Shift: add height`,
+      line: `Drag or click two points`,
+      face: this.action === 'paint' ? 'Click a face to paint it' : `Click a face · drag for more layers`,
+      fill: this.action === 'add' ? 'Click to fill an enclosed area' : `Click to ${verb} connected same-colour voxels`,
     };
     this.onHint(hints[this.brush]);
   }
@@ -405,7 +405,7 @@ export class Editor {
         const t = this.vp.rayAxisParam(e.clientX, e.clientY, op.origin, op.axis);
         op.height = Math.max(1, Math.round(t * op.dir) + 1);
         this.previewOp();
-        this.onHint(`${this.action === 'add' ? 'Extrude' : 'Dig'} ${op.height} layer${op.height > 1 ? 's' : ''} — release to apply`);
+        this.onHint(`${op.height} layer${op.height > 1 ? 's' : ''}`);
         break;
       }
       case 'select': {
@@ -440,14 +440,14 @@ export class Editor {
           // a plain click (no drag) starts click-click mode: the next click sets the far corner
           if (Math.hypot(e.clientX - op.downX, e.clientY - op.downY) < 5) {
             op.clickMode = true;
-            this.onHint('Click again to set the opposite corner (hold Shift on that click to add height) · Esc cancels');
+            this.onHint('Click the other corner');
           } else this.finishRect(e.shiftKey);
         }
         break;
       case 'line':
         if (!op.clickMode && Math.hypot(e.clientX - op.downX, e.clientY - op.downY) < 5) {
           op.clickMode = true;
-          this.onHint('Click again to set the end of the line · Esc cancels');
+          this.onHint('Click the end point');
         } else if (!op.clickMode) this.commitLine();
         break;
       case 'face': {
@@ -488,7 +488,7 @@ export class Editor {
       const [lo, hi] = this.boxCells(op);
       this.vp.setPreviewBox(lo, hi, col, ACTION_COLOR[this.action]);
       const d = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
-      if (op.phase === 'rect') this.onHint(`Box ${d.join(' × ')}${op.clickMode ? ' — click to finish' : ' — release to finish'} (hold Shift to add height)`);
+      if (op.phase === 'rect') this.onHint(`${d.join(' × ')}`);
       // mirrored boxes
       const ghosts: GhostVoxel[] = [];
       if (this.mirror.some(Boolean)) {
@@ -543,7 +543,7 @@ export class Editor {
     if (op?.kind !== 'box') return;
     const [lo, hi] = this.boxCells(op);
     const vol = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
-    if (vol > 20_000_000) { this.onToast('That box is too big (over 20 million voxels)'); this.cancelOp(); return; }
+    if (vol > 20_000_000) { this.onToast('Box too big'); this.cancelOp(); return; }
     this.doc.begin({ add: 'Add box', erase: 'Erase box', paint: 'Paint box' }[this.action]);
     for (let x = lo[0]; x <= hi[0]; x++) for (let y = lo[1]; y <= hi[1]; y++) for (let z = lo[2]; z <= hi[2]; z++) this.apply([x, y, z]);
     this.doc.end();
@@ -556,7 +556,7 @@ export class Editor {
   private fill(h: Hit) {
     if (this.action === 'add') {
       const cells = this.floodEmpty2D(h.place, this.axisOf(h.normal));
-      if (!cells) { this.onToast('Fill needs an area enclosed by voxels inside the model size'); return; }
+      if (!cells) { this.onToast('Area isn\'t enclosed'); return; }
       this.doc.begin('Fill');
       for (const c of cells) this.apply(c);
       this.doc.end();
@@ -692,7 +692,7 @@ export class Editor {
   // ------------------------------------------------------------ clipboard
   copy(): boolean {
     const coords = this.doc.selectedCoords();
-    if (!coords.length) { this.onToast('Nothing selected — use Select (S) or Ctrl+A first'); return false; }
+    if (!coords.length) { this.onToast('Nothing selected'); return false; }
     const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
     for (const p of coords) for (let a = 0; a < 3; a++) { min[a] = Math.min(min[a], p[a]); max[a] = Math.max(max[a], p[a]); }
     this.clipboard = {
@@ -703,7 +703,7 @@ export class Editor {
         return { x: x - min[0], y: y - min[1], z: z - min[2], c, rgb: this.doc.palette.get(c) };
       }),
     };
-    this.onToast(`Copied ${coords.length} voxel${coords.length > 1 ? 's' : ''}`);
+    this.onToast(`Copied ${coords.length}`);
     return true;
   }
 
@@ -740,7 +740,7 @@ export class Editor {
   /** Lift the selection into a floating layer that can be moved. */
   moveSelection() {
     const coords = this.doc.selectedCoords();
-    if (!coords.length) { this.onToast('Select voxels to move first'); return; }
+    if (!coords.length) { this.onToast('Nothing selected'); return; }
     this.cancelFloat();
     this.cancelOp();
     const min: Vec3 = [Infinity, Infinity, Infinity], max: Vec3 = [-Infinity, -Infinity, -Infinity];
@@ -885,7 +885,7 @@ export class Editor {
     this.op = null;
     this.renderFloat();
     this.doc.setSelection(keys);
-    if (blocked) this.onToast(`${blocked} voxels were outside the fixed model size and were dropped`);
+    if (blocked) this.onToast(`${blocked} outside size, dropped`);
     this.onChange();
     this.updateHint();
   }

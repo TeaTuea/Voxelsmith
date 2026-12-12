@@ -1,9 +1,9 @@
 import { h } from './dom';
 
 /**
- * Two dock columns (left/right) holding panels. Drag a panel by its header to
- * move it to another spot or column; click the arrow to collapse it.
- * Drag the inner edge of a column to resize it. The layout is saved.
+ * Dock columns holding panels. Drag a panel by its header to move it within or
+ * between columns; click the arrow to collapse it. Drag a column's edge to
+ * resize it. The layout is saved.
  */
 export interface PanelDef {
   id: string;
@@ -15,18 +15,16 @@ export interface PanelDef {
   actions?: HTMLElement[];
 }
 
-interface Layout {
-  left: string[];
-  right: string[];
+export interface Layout {
+  cols: Record<string, string[]>;
   collapsed: string[];
-  widths: { left: number; right: number };
+  widths: Record<string, number>;
 }
 
-const KEY = 'dockLayout.v1';
+const KEY = 'dockLayout.v2';
 
 export class Dock {
-  left: HTMLElement;
-  right: HTMLElement;
+  cols: Record<string, HTMLElement> = {};
   private panels = new Map<string, HTMLElement>();
   private layout: Layout;
   private marker = h('div', { class: 'dock-marker' });
@@ -34,14 +32,14 @@ export class Dock {
 
   constructor(private defaults: Layout) {
     this.layout = this.load();
-    this.left = h('aside', { class: 'dock left' });
-    this.right = h('aside', { class: 'dock right' });
-    for (const col of [this.left, this.right]) {
+    for (const name of Object.keys(defaults.cols)) {
+      const col = h('aside', { class: 'dock dock-' + name });
       col.addEventListener('dragover', (e) => this.dragOver(e, col));
       col.addEventListener('drop', (e) => this.drop(e, col));
       col.addEventListener('dragleave', (e) => {
         if (!col.contains(e.relatedTarget as Node)) this.marker.remove();
       });
+      this.cols[name] = col;
     }
     this.applyWidths();
   }
@@ -49,14 +47,15 @@ export class Dock {
   private load(): Layout {
     try {
       const l = JSON.parse(localStorage.getItem(KEY) || 'null');
-      if (l && Array.isArray(l.left) && Array.isArray(l.right)) return { ...this.defaults, ...l };
+      if (l && l.cols) return { ...structuredClone(this.defaults), ...l, widths: { ...this.defaults.widths, ...l.widths } };
     } catch { /* ignore */ }
     return structuredClone(this.defaults);
   }
 
   private save() {
-    this.layout.left = [...this.left.querySelectorAll<HTMLElement>(':scope > .dpanel')].map((p) => p.dataset.id!);
-    this.layout.right = [...this.right.querySelectorAll<HTMLElement>(':scope > .dpanel')].map((p) => p.dataset.id!);
+    for (const [name, col] of Object.entries(this.cols)) {
+      this.layout.cols[name] = [...col.querySelectorAll<HTMLElement>(':scope > .dpanel')].map((p) => p.dataset.id!);
+    }
     localStorage.setItem(KEY, JSON.stringify(this.layout));
   }
 
@@ -65,24 +64,23 @@ export class Dock {
     this.layout = structuredClone(this.defaults);
     this.place();
     this.applyWidths();
+    window.dispatchEvent(new Event('resize'));
   }
 
-  /** Splitter elements to put between the columns and the viewport. */
-  splitter(side: 'left' | 'right') {
+  /** A drag handle that resizes column `name`; `grow` is +1 if dragging right widens it. */
+  splitter(name: string, grow: 1 | -1) {
     const s = h('div', { class: 'dock-split', title: 'Drag to resize' });
     s.addEventListener('pointerdown', (e) => {
       s.setPointerCapture(e.pointerId);
-      const startX = e.clientX, startW = this.layout.widths[side];
+      const startX = e.clientX, startW = this.layout.widths[name];
       const mv = (ev: PointerEvent) => {
-        const dx = ev.clientX - startX;
-        this.layout.widths[side] = Math.max(200, Math.min(520, startW + (side === 'left' ? dx : -dx)));
+        this.layout.widths[name] = Math.max(90, Math.min(560, startW + (ev.clientX - startX) * grow));
         this.applyWidths();
       };
       const up = () => {
         s.removeEventListener('pointermove', mv);
         s.removeEventListener('pointerup', up);
         this.save();
-        window.dispatchEvent(new Event('resize'));
       };
       s.addEventListener('pointermove', mv);
       s.addEventListener('pointerup', up);
@@ -91,14 +89,13 @@ export class Dock {
   }
 
   private applyWidths() {
-    this.left.style.width = this.layout.widths.left + 'px';
-    this.right.style.width = this.layout.widths.right + 'px';
+    for (const [name, col] of Object.entries(this.cols)) col.style.width = (this.layout.widths[name] ?? 200) + 'px';
   }
 
   add(def: PanelDef) {
     const chev = h('button', { class: 'dp-chev', title: 'Collapse / expand' }, '▾');
-    const head = h('div', { class: 'dp-head', draggable: true, title: 'Drag to move this panel' },
-      chev, h('span', { class: 'dp-title' }, def.title), h('span', { class: 'dp-grip' }, '⋮⋮'),
+    const head = h('div', { class: 'dp-head', draggable: true, title: 'Drag to move · double-click to collapse' },
+      chev, h('span', { class: 'dp-title' }, def.title),
       h('div', { class: 'dp-actions' }, ...(def.actions ?? [])),
     );
     const panel = h('section', { class: 'dpanel' + (def.grow ? ' grow' : ''), 'data-id': def.id }, head, h('div', { class: 'dp-body' }, def.body));
@@ -122,17 +119,17 @@ export class Dock {
   /** Put panels into columns according to the saved layout. */
   place() {
     const seen = new Set<string>();
-    for (const [side, col] of [['left', this.left], ['right', this.right]] as const) {
-      for (const id of this.layout[side]) {
+    for (const [name, col] of Object.entries(this.cols)) {
+      for (const id of this.layout.cols[name] ?? []) {
         const p = this.panels.get(id);
         if (p && !seen.has(id)) { col.append(p); seen.add(id); }
       }
     }
-    // panels added in a newer version that the saved layout doesn't know about
+    // panels the saved layout doesn't know about go to their default column
     for (const [id, p] of this.panels) {
       if (seen.has(id)) continue;
-      const side = this.defaults.left.includes(id) ? this.left : this.right;
-      side.append(p);
+      const name = Object.keys(this.defaults.cols).find((n) => this.defaults.cols[n].includes(id)) ?? Object.keys(this.cols)[0];
+      this.cols[name].append(p);
     }
     for (const [id, p] of this.panels) p.classList.toggle('collapsed', this.layout.collapsed.includes(id));
   }

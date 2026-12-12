@@ -54,10 +54,9 @@ export class App {
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
   dock = new Dock({
-    left: ['palette', 'colour', 'tools'],
-    right: ['projects', 'model', 'selection', 'history'],
+    cols: { pal: ['palette', 'colour'], tools: ['tools'], right: ['projects', 'model', 'selection', 'history'] },
     collapsed: [],
-    widths: { left: 272, right: 272 },
+    widths: { pal: 176, tools: 112, right: 248 },
   });
   projectsDir = localStorage.getItem('projectsDir') || '';
 
@@ -132,14 +131,14 @@ export class App {
     this.el.canvas = h('canvas', { class: 'view-canvas', tabindex: 0 });
     this.el.floatBar = h('div', { class: 'float-bar' });
     this.el.views = this.buildViewButtons();
-    this.el.empty = h('div', { class: 'empty-hint' }, 'Click the grid to place your first voxel', h('small', null, 'Right-drag to orbit · middle-drag to pan · scroll to zoom · ? for all shortcuts'));
+    this.el.empty = h('div', { class: 'empty-hint' }, 'Click to place');
     const main = h('main', { class: 'viewport' }, this.el.canvas, this.el.views, this.el.floatBar, this.el.empty);
 
     this.el.hint = h('span', { class: 'st-hint' });
     this.el.hoverInfo = h('span', { class: 'st-hover' });
     this.el.count = h('span', { class: 'st-count' });
     const status = h('footer', { class: 'statusbar' }, this.el.hint, this.el.hoverInfo, this.el.count);
-    root.append(header, h('div', { class: 'workspace' }, this.dock.left, this.dock.splitter('left'), main, this.dock.splitter('right'), this.dock.right), status);
+    root.append(header, h('div', { class: 'workspace' }, this.dock.cols.pal, this.dock.splitter('pal', 1), this.dock.cols.tools, this.dock.splitter('tools', 1), main, this.dock.splitter('right', -1), this.dock.cols.right), status);
   }
 
   private buildViewButtons() {
@@ -190,52 +189,57 @@ export class App {
       this.el.palGrid.append(sw);
     }
     this.el.activeIdx = h('span', { class: 'active-idx' });
+    const ib = (ico: string, title: string, fn: (e: MouseEvent) => void) => h('button', { class: 'ibtn', title, onclick: fn }, icon(ico));
     D.add({
-      id: 'palette', title: 'Palette',
-      actions: [
-        h('button', { class: 'small', title: 'Load a palette from PNG, GPL, HEX, ASE, JSON, TXT or a .vox file', onclick: () => this.importPaletteDialog() }, 'Import'),
-        h('button', { class: 'small', title: 'Save the palette as PNG, GPL, HEX, ASE, JSON or TXT', onclick: () => this.exportPaletteDialog() }, 'Export'),
-        h('button', { class: 'small', title: 'More palette actions', onclick: (e: MouseEvent) => this.paletteMenu(e) }, '⋯'),
-      ],
-      body: h('div', null, this.el.palGrid,
-        h('div', { class: 'pal-foot' }, this.el.activeIdx, h('small', null, 'Drag to swap · right-click'))),
+      id: 'palette', title: 'Palette', grow: true,
+      body: h('div', { class: 'pal' }, this.el.palGrid,
+        h('div', { class: 'pal-tools' },
+          ib(ICONS.open, 'Import palette (PNG, GPL, HEX, ASE, JSON, TXT, .vox)', () => this.importPaletteDialog()),
+          ib(ICONS.save, 'Export palette (PNG, GPL, HEX, ASE, JSON, TXT)', () => this.exportPaletteDialog()),
+          ib(ICONS.more, 'Sort, clean up, reset…', (e) => this.paletteMenu(e)),
+          this.el.activeIdx,
+        )),
     });
 
     // ---- colour
     D.add({ id: 'colour', title: 'Colour', body: this.picker.el });
 
-    // ---- tools
-    const action = this.tiles<Action>(
-      [['add', 'Add', ICONS.add, 'A'], ['erase', 'Erase', ICONS.erase, 'E'], ['paint', 'Paint', ICONS.paint, 'P']],
-      () => (this.ed.tool === 'brush' ? this.ed.action : null), (v) => this.ed.setAction(v), 'wide3',
-    );
+    // ---- tools (narrow column)
     const brush = this.tiles<Brush>(
       [['voxel', 'Voxel', ICONS.voxel, '1'], ['box', 'Box', ICONS.box, '2'], ['line', 'Line', ICONS.line, '3'], ['face', 'Face', ICONS.face, '4'], ['fill', 'Fill', ICONS.fill, '5']],
-      () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'five',
+      () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'icons',
     );
+    const modeBtns = (['add', 'erase', 'paint'] as Action[]).map((a) =>
+      h('button', { 'data-v': a, title: `${{ add: 'Add', erase: 'Erase', paint: 'Paint' }[a]}  (${{ add: 'A', erase: 'E', paint: 'P' }[a]})`, onclick: () => this.ed.setAction(a) },
+        { add: 'Add', erase: 'Erase', paint: 'Paint' }[a]));
     const other = this.tiles<'select' | 'pick'>(
-      [['select', 'Select', ICONS.select, 'S'], ['pick', 'Pick', ICONS.pick, 'I or Alt+click']],
-      () => (this.ed.tool === 'brush' ? null : this.ed.tool), (v) => this.ed.setTool(v), 'two',
+      [['select', 'Select', ICONS.select, 'S'], ['pick', 'Pick colour', ICONS.pick, 'I or Alt+click']],
+      () => (this.ed.tool === 'brush' ? null : this.ed.tool), (v) => this.ed.setTool(v), 'icons',
+    );
+    const ib2 = (ico: string, title: string, fn: () => void) => h('button', { title, onclick: fn }, icon(ico));
+    other.el.append(
+      ib2(ICONS.move, 'Move selection (M)', () => this.ed.moveSelection()),
+      ib2(ICONS.copy, `Copy (${MOD}+C)`, () => this.ed.copy()),
+      ib2(ICONS.paste, `Paste (${MOD}+V)`, () => this.ed.paste()),
+      ib2(ICONS.trash, 'Delete selection (Del)', () => this.ed.deleteSelection()),
     );
     const mirrorBtns = ['X', 'Y', 'Z'].map((a, i) =>
       h('button', { class: 'mirror-' + a.toLowerCase(), title: `Mirror across ${a}`, onclick: () => this.ed.toggleMirror(i) }, a),
     );
     D.add({
-      id: 'tools', title: 'Tools',
+      id: 'tools', title: 'Brush',
       body: h('div', { class: 'tools' },
-        h('div', { class: 'lbl' }, 'Mode'), action.el,
-        h('div', { class: 'lbl' }, 'Brush'), brush.el,
-        h('div', { class: 'tools-row' },
-          other.el,
-          h('div', { class: 'mirror' },
-            h('div', { class: 'lbl' }, 'Mirror'),
-            h('div', { class: 'mirror-btns' }, ...mirrorBtns,
-              h('button', { title: 'Put the mirror planes through the centre of the model', onclick: () => this.ed.centerMirror() }, '⌖')),
-          ),
-        ),
+        brush.el,
+        h('div', { class: 'modes' }, ...modeBtns),
+        other.el,
+        h('div', { class: 'mirror-btns', title: 'Mirror' },
+          h('button', { title: 'Put the mirror planes through the centre of the model', onclick: () => this.ed.centerMirror() }, icon(ICONS.mirror)),
+          ...mirrorBtns),
       ),
     });
-    this.syncers.push(action.sync, brush.sync, other.sync, () => {
+    this.syncers.push(brush.sync, other.sync, () => {
+      const on = this.ed.tool === 'brush' ? this.ed.action : null;
+      modeBtns.forEach((b) => b.classList.toggle('on', b.dataset.v === on));
       mirrorBtns.forEach((b, i) => b.classList.toggle('on', this.ed.mirror[i]));
     });
 
@@ -267,7 +271,6 @@ export class App {
       h('option', { value: 'center' }, 'Grow from centre'),
       h('option', { value: 'min' }, 'Grow from corner'),
     );
-    this.el.sizeNote = h('div', { class: 'note' });
     D.add({
       id: 'model', title: 'Model size',
       body: h('div', null,
@@ -279,7 +282,6 @@ export class App {
           h('button', { title: 'Delete voxels outside the fixed size', onclick: () => this.cropToBounds() }, 'Crop'),
           h('button', { title: 'Move the model so it sits centred on the grid at the origin', onclick: () => this.recenter() }, 'Center'),
         ),
-        this.el.sizeNote,
       ),
     });
 
@@ -315,13 +317,13 @@ export class App {
   private async refreshProjects() {
     if (!this.projectsDir) this.projectsDir = await this.api.projectsDefaultDir();
     const dir = this.projectsDir;
-    this.el.projDir.textContent = '📁 ' + (dir.split(/[\\/]/).pop() || dir);
+    this.el.projDir.textContent = dir.split(/[\\/]/).pop() || dir;
     this.el.projDir.title = `${dir}\nClick to change the folder`;
     const list = await this.api.projectsList(dir);
     const L = this.el.projList;
     L.innerHTML = '';
-    if (!list) { L.append(h('div', { class: 'note' }, 'Folder not found.')); return; }
-    if (!list.length) { L.append(h('div', { class: 'note' }, 'No models here yet. Save one with Ctrl+S and it shows up here.')); return; }
+    if (!list) { L.append(h('div', { class: 'note' }, 'Folder missing')); return; }
+    if (!list.length) { L.append(h('div', { class: 'note' }, 'Empty')); return; }
     for (const f of list) {
       const cur = f.path === this.doc.filePath;
       const thumb = f.thumb ? h('img', { src: f.thumb, alt: '' }) : h('div', { class: 'proj-ph' }, icon(ICONS.voxel), f.name.split('.').pop()!.toUpperCase());
@@ -408,10 +410,10 @@ export class App {
     for (let i = 1; i < 256; i++) (sw[i - 1] as HTMLElement).classList.toggle('on', i === this.ed.color);
     const c = this.doc.palette.get(this.ed.color);
     this.el.activeIdx.innerHTML = '';
-    this.el.activeIdx.append(h('span', { class: 'dot', style: { background: toHex(c) } }), `#${this.ed.color} · ${toHex(c)}`);
+    this.el.activeIdx.append(`#${this.ed.color}`); this.el.activeIdx.title = toHex(c);
     this.picker.set(c);
     const n = this.doc.selectedCoords().length;
-    this.el.selInfo.textContent = n ? `${n.toLocaleString()} voxel${n > 1 ? 's' : ''} selected` : 'Nothing selected';
+    this.el.selInfo.textContent = n ? `${n.toLocaleString()} selected` : '';
     this.renderFloatBar();
   }
 
@@ -422,14 +424,13 @@ export class App {
     if (!f) return;
     if (bar.childElementCount) return;
     bar.append(
-      h('span', { class: 'fb-label' }, 'Placing'),
-      h('button', { title: 'Rotate around Y (R)', onclick: () => this.ed.rotateFloat(1) }, '⟳ Y'),
+            h('button', { title: 'Rotate around Y (R)', onclick: () => this.ed.rotateFloat(1) }, '⟳ Y'),
       h('button', { title: 'Rotate around X (Shift+R)', onclick: () => this.ed.rotateFloat(0) }, '⟳ X'),
       h('button', { title: 'Rotate around Z (Ctrl+R)', onclick: () => this.ed.rotateFloat(2) }, '⟳ Z'),
       h('button', { title: 'Flip X', onclick: () => this.ed.flipFloat(0) }, '⇋ X'),
       h('button', { title: 'Flip Y', onclick: () => this.ed.flipFloat(1) }, '⇋ Y'),
       h('button', { title: 'Flip Z', onclick: () => this.ed.flipFloat(2) }, '⇋ Z'),
-      h('button', { title: 'Attach to the mouse (G)', onclick: () => this.ed.setFollow(true) }, 'Follow mouse'),
+      h('button', { title: 'Attach to the mouse (G)', onclick: () => this.ed.setFollow(true) }, 'Follow'),
       h('button', { class: 'primary', title: 'Place (Enter)', onclick: () => this.ed.commitFloat() }, 'Place'),
       h('button', { title: 'Cancel (Esc)', onclick: () => this.ed.cancelFloat() }, 'Cancel'),
     );
@@ -459,9 +460,6 @@ export class App {
       if (document.activeElement !== inp) inp.value = String(d[i] || 0);
     });
     (this.el.anchor as HTMLSelectElement).disabled = mode === 'auto';
-    this.el.sizeNote.textContent = mode === 'auto'
-      ? 'Size updates automatically as you build. Switch to Fixed to set it yourself.'
-      : 'Fixed size: placing outside the orange box is blocked.';
     this.el.empty.style.display = this.doc.grid.count ? 'none' : '';
   }
 
@@ -648,7 +646,7 @@ export class App {
     const remap = identityMap();
     order.forEach((oldI, k) => (remap[oldI] = k + 1));
     this.doc.replacePalette(colors, 'Remove unused colours', remap);
-    toast(`${order.length} colours in use; the rest were cleared`);
+    toast(`${order.length} colours kept`);
   }
 
   private replaceColor(from: number, to: number) {
@@ -690,7 +688,7 @@ export class App {
         for (let i = 1; i < 256; i++) remap[i] = np.nearest(this.doc.palette.get(i));
         this.doc.replacePalette(next, 'Import palette', remap);
       } else this.doc.replacePalette(next, 'Import palette');
-      toast(`Palette imported from ${f.name}`);
+      toast('Palette imported');
     } catch (err) {
       this.error('Could not import palette', err);
     }
@@ -892,7 +890,7 @@ export class App {
         const r = readVox(data);
         ({ grid, palette } = r);
         this.doc.savePath = null;
-        if (r.models > 1) toast(`Merged ${r.models} models from the .vox file into one`);
+        if (r.models > 1) toast(`Merged ${r.models} models`);
       } else throw new Error('Unsupported file type');
       this.doc.load(grid, palette, bounds);
       this.doc.filePath = path;
@@ -1003,7 +1001,7 @@ export class App {
     try {
       await this.api.writeFile(p, writeVox(this.doc.grid, this.doc.palette));
       const d = this.doc.bounds.dims();
-      toast(d.some((v) => v > 256) ? 'Exported .vox (split into 256³ pieces — larger than one .vox model)' : 'Exported .vox');
+      toast(d.some((v) => v > 256) ? 'Exported (split into 256³ parts)' : 'Exported');
     } catch (err) {
       this.error('Export failed', err);
     }
@@ -1193,10 +1191,6 @@ export class App {
     this.vp.showGrid = this.settings.showGrid;
     this.vp.rebuildGrid();
     if (this.ed) this.ed.xraySelect = this.settings.xraySelect;
-    const hint = this.el.empty.querySelector('small');
-    if (hint) hint.textContent = this.settings.mousePreset === 'blender'
-      ? 'Middle-drag to orbit · Shift+middle-drag to pan · scroll to zoom · ? for all shortcuts'
-      : 'Right-drag to orbit · middle-drag to pan · scroll to zoom · ? for all shortcuts';
   }
 
   // ================================================================ keyboard

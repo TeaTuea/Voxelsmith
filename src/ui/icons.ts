@@ -17,4 +17,11 @@ export const ICONS = {
   mirror: svg('<path d="M10 3v14" stroke-dasharray="2 2"/><path d="M7 6L3 10l4 4zM13 6l4 4-4 4z"/>'),
   undo: svg('<path d="M7 5L3 9l4 4"/><path d="M3 9h9a4 4 0 0 1 0 8H9"/>'),
   redo: svg('<path d="M13 5l4 4-4 4"/><path d="M17 9H8a4 4 0 0 0 0 8h3"/>'),
+  trash: svg('<path d="M4 6h12M8 6V4h4v2M6 6l1 10h6l1-10"/>'),
+  copy: svg('<rect x="7" y="7" width="9" height="9" rx="1"/><path d="M4 13V4h9"/>'),
+  paste: svg('<rect x="5" y="4" width="10" height="13" rx="1"/><path d="M8 4V3h4v1M8 9h4M8 12h4"/>'),
+  open: svg('<path d="M3 6h5l2 2h7v8H3z"/>'),
+  save: svg('<path d="M10 3v9M6 8l4 4 4-4M4 15h12"/>'),
+  more: svg('<circle cx="5" cy="10" r="1.2"/><circle cx="10" cy="10" r="1.2"/><circle cx="15" cy="10" r="1.2"/>'),
+  center: svg('<circle cx="10" cy="10" r="5"/><path d="M10 2v4M10 14v4M2 10h4M14 10h4"/>'),
 };

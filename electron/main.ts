@@ -69,8 +69,11 @@ function createWindow() {
   win.on('closed', () => (win = null));
 }
 
+// test mode runs isolated from the user's real settings/autosave
+if (process.env.VSMITH_SCREENSHOT) app.setPath('userData', path.join(app.getPath('temp'), 'voxelsmith-test'));
+
 // one instance: opening a file from the file manager focuses the existing window
-if (!app.requestSingleInstanceLock()) {
+if (!process.env.VSMITH_SCREENSHOT && !app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', (_e, argv) => {
