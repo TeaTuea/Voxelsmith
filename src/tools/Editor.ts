@@ -25,7 +25,7 @@ interface Floating {
 
 type Op =
   | { kind: 'stroke'; axis: number; layer: number; visited: Set<string>; last: Vec3 | null; downX: number; downY: number; t0: number; dragging: boolean }
-  | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3; clickMode?: boolean; downX: number; downY: number }
+  | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3; clickMode?: boolean; downX: number; downY: number; select?: 'replace' | 'add' | 'sub' }
   | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number; clickMode?: boolean; downX: number; downY: number }
   | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
   | { kind: 'select'; x0: number; y0: number; x1: number; y1: number; mode: 'replace' | 'add' | 'sub' }
@@ -102,7 +102,7 @@ export class Editor {
       this.onHint(`Height ${this.op.height} · move to raise · click to place · Esc: cancel`);
       return;
     }
-    if (this.tool === 'select') { this.onHint('Drag: box select · Double-click: connected · Shift: add · Ctrl: remove'); return; }
+    if (this.tool === 'select') { this.onHint('Drag on the model: 3D box, then move for depth & click · Drag on empty space: rectangle · Double-click: connected · Shift: add · Ctrl: remove'); return; }
     if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour'); return; }
     const verb = { add: 'add', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
@@ -305,6 +305,18 @@ export class Editor {
         if (h?.voxel) this.applySelection(this.floodSameColor(h.pos).map((p) => key(...p)), this.selMode(e));
         return;
       }
+      // on a voxel: grid-aligned 3D box (drag the base, pull for depth, click);
+      // on empty space: screen rectangle
+      const sh = this.vp.pick(e.clientX, e.clientY, false);
+      if (sh?.voxel) {
+        const axis = this.axisOf(sh.normal);
+        this.op = {
+          kind: 'box', phase: 'rect', a: sh.pos, b: sh.pos, axis, height: 1, dir: -sh.normal[axis],
+          origin: new THREE.Vector3(), downX: e.clientX, downY: e.clientY, select: this.selMode(e),
+        };
+        this.previewOp();
+        return;
+      }
       this.op = { kind: 'select', x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, mode: this.selMode(e) };
       return;
     }
@@ -400,7 +412,7 @@ export class Editor {
           if (c) op.b = c;
         } else {
           const t = this.vp.rayAxisParam(e.clientX, e.clientY, op.origin, op.axis);
-          op.height = Math.max(1, Math.round(t * op.dir) + 1);
+          op.height = Math.max(1, Math.round(op.select ? Math.abs(t) : t * op.dir) + 1);
           this.updateHint();
         }
         this.previewOp();
@@ -451,6 +463,7 @@ export class Editor {
         if (op.phase === 'rect' && !op.clickMode) {
           // a plain click (no drag) starts click-click mode: the next click sets the far corner
           if (Math.hypot(e.clientX - op.downX, e.clientY - op.downY) < 5) {
+            if (op.select) { this.commitBox(); break; } // plain click selects one voxel
             op.clickMode = true;
             this.onHint('Click the other corner');
           } else this.finishRect(e.shiftKey);
@@ -498,6 +511,12 @@ export class Editor {
     if (!op) return;
     if (op.kind === 'box') {
       const [lo, hi] = this.boxCells(op);
+      if (op.select) {
+        this.vp.setPreviewBox(lo, hi, 0x5b8fd9, 0x8fb8ff, 0.12);
+        const d = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
+        this.onHint(op.phase === 'rect' ? d.join(' × ') : `${d.join(' × ')} · move for depth · click to select`);
+        return;
+      }
       this.vp.setPreviewBox(lo, hi, col, ACTION_COLOR[this.action]);
       const d = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
       if (op.phase === 'rect') this.onHint(`${d.join(' × ')}`);
@@ -554,6 +573,18 @@ export class Editor {
     const op = this.op;
     if (op?.kind !== 'box') return;
     const [lo, hi] = this.boxCells(op);
+    if (op.select) {
+      const keys: string[] = [];
+      const g = this.doc.grid;
+      const vol = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
+      if (vol > g.count * 4) g.forEach((x, y, z) => { if (x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2]) keys.push(key(x, y, z)); });
+      else for (let x = lo[0]; x <= hi[0]; x++) for (let y = lo[1]; y <= hi[1]; y++) for (let z = lo[2]; z <= hi[2]; z++) if (g.get(x, y, z)) keys.push(key(x, y, z));
+      this.applySelection(keys, op.select);
+      this.op = null;
+      this.vp.setPreviewBox(null);
+      this.updateHint();
+      return;
+    }
     const vol = (hi[0] - lo[0] + 1) * (hi[1] - lo[1] + 1) * (hi[2] - lo[2] + 1);
     if (vol > 20_000_000) { this.onToast('Box too big'); this.cancelOp(); return; }
     this.doc.begin({ add: 'Add box', erase: 'Erase box', paint: 'Paint box' }[this.action]);
@@ -662,9 +693,18 @@ export class Editor {
 
   /** True if the voxel has an exposed face looking roughly toward the camera and no voxel blocks it. */
   private visibleFrom(x: number, y: number, z: number, cam: THREE.Vector3) {
-    const ray = new THREE.Ray(cam.clone(), new THREE.Vector3(x + 0.5, y + 0.5, z + 0.5).sub(cam).normalize());
-    const h = this.vp.castRay(ray);
-    return !!h && h.pos[0] === x && h.pos[1] === y && h.pos[2] === z;
+    // aim at the centre of each open face that looks toward the camera
+    const g = this.doc.grid;
+    const N: Vec3[] = [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]];
+    for (const n of N) {
+      if (g.get(x + n[0], y + n[1], z + n[2])) continue;
+      const p = new THREE.Vector3(x + 0.5 + n[0] * 0.499, y + 0.5 + n[1] * 0.499, z + 0.5 + n[2] * 0.499);
+      const d = p.clone().sub(cam);
+      if (d.x * n[0] + d.y * n[1] + d.z * n[2] >= 0) continue; // face points away
+      const h = this.vp.castRay(new THREE.Ray(cam.clone(), d.normalize()));
+      if (h && h.pos[0] === x && h.pos[1] === y && h.pos[2] === z) return true;
+    }
+    return false;
   }
 
   selectAll() {
