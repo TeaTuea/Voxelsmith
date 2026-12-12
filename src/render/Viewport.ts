@@ -349,7 +349,11 @@ export class Viewport {
     this.renderer.render(this.scene, this.cam.camera);
   }
 
+  /** stop drawing (e.g. while the render view is showing) */
+  paused = false;
+
   private frame() {
+    if (this.paused) { if (this.cam.update()) this.onCameraChange(); return; }
     this.syncMeshes();
     if (this.cam.update()) { this.needsRender = true; this.onCameraChange(); }
     if (!this.needsRender) return;

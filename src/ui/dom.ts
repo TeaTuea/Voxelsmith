@@ -72,19 +72,24 @@ export interface MenuItem {
   action?: () => void;
   enabled?: () => boolean;
   checked?: () => boolean;
-  submenu?: () => MenuItem[];
+  submenu?: () => MenuEntry[];
 }
 export type MenuEntry = MenuItem | 'sep';
 
-let openMenu: HTMLElement | null = null;
-export function closeMenus() {
-  openMenu?.remove();
-  openMenu = null;
-  document.querySelectorAll('.menubar .open').forEach((e) => e.classList.remove('open'));
+/** open menus, parent first (submenus cascade beside their row) */
+const menuStack: HTMLElement[] = [];
+let menuAnchor: HTMLElement | null = null;
+export function closeMenus(fromLevel = 0) {
+  while (menuStack.length > fromLevel) menuStack.pop()!.remove();
+  if (fromLevel === 0) {
+    menuAnchor?.classList.remove('open');
+    menuAnchor = null;
+    document.querySelectorAll('.menubar .open').forEach((e) => e.classList.remove('open'));
+  }
 }
 
-export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTMLElement) {
-  closeMenus();
+export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTMLElement, level = 0) {
+  closeMenus(level);
   const m = h('div', { class: 'menu', role: 'menu' });
   for (const it of items) {
     if (it === 'sep') { m.append(h('div', { class: 'menu-sep' })); continue; }
@@ -99,28 +104,31 @@ export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTML
       h('span', { class: 'menu-label' }, it.label),
       h('span', { class: 'menu-key' }, it.shortcut ?? (it.submenu ? '›' : '')),
     );
+    const openSub = () => {
+      const r = row.getBoundingClientRect();
+      const sub = it.submenu!();
+      showMenu(sub.length ? sub : [{ label: '(empty)', enabled: () => false }], r.right - 2, r.top - 4, undefined, level + 1);
+      m.querySelectorAll('.menu-item.sub-open').forEach((e) => e.classList.remove('sub-open'));
+      row.classList.add('sub-open');
+    };
     if (it.submenu) {
-      row.onclick = (e) => {
-        e.stopPropagation();
-        const r = row.getBoundingClientRect();
-        const sub = it.submenu!();
-        const keep = openMenu;
-        showMenu(sub.length ? sub : [{ label: '(empty)', enabled: () => false }], r.right, r.top);
-        keep?.remove();
-      };
+      row.onclick = (e) => { e.stopPropagation(); openSub(); };
+      row.onmouseenter = openSub;
+    } else {
+      row.onmouseenter = () => { closeMenus(level + 1); m.querySelectorAll('.menu-item.sub-open').forEach((e) => e.classList.remove('sub-open')); };
     }
     m.append(row);
   }
   document.body.append(m);
   const r = m.getBoundingClientRect();
-  m.style.left = Math.min(x, window.innerWidth - r.width - 4) + 'px';
-  m.style.top = Math.min(y, window.innerHeight - r.height - 4) + 'px';
-  openMenu = m;
-  anchor?.classList.add('open');
+  m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4)) + 'px';
+  m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) + 'px';
+  menuStack.push(m);
+  if (anchor) { menuAnchor = anchor; anchor.classList.add('open'); }
 }
 
 document.addEventListener('mousedown', (e) => {
-  if (openMenu && !openMenu.contains(e.target as Node) && !(e.target as HTMLElement).closest('.menubar button')) closeMenus();
+  if (menuStack.length && !menuStack.some((m) => m.contains(e.target as Node)) && !(menuAnchor && menuAnchor.contains(e.target as Node))) closeMenus();
 });
 
 export interface AskOptions {
@@ -145,4 +153,16 @@ export async function ask(o: AskOptions): Promise<number> {
     ),
   );
   return r ?? o.cancelId ?? o.buttons.length - 1;
+}
+
+/** Small in-app text prompt (name a file/folder). Resolves null on cancel. */
+export function promptText(title: string, value = '', okLabel = 'OK'): Promise<string | null> {
+  return modal<string>(title, (close) => {
+    const inp = h('input', { type: 'text', value, class: 'prompt-input', spellcheck: false });
+    const ok = () => { const v = inp.value.trim(); if (v) close(v); };
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') ok(); if (e.key === 'Escape') close(null); e.stopPropagation(); });
+    setTimeout(() => { inp.focus(); const dot = value.lastIndexOf('.'); inp.setSelectionRange(0, dot > 0 ? dot : value.length); });
+    return h('div', { class: 'modal-body ask' }, inp,
+      h('div', { class: 'modal-foot' }, h('button', { class: 'primary', onclick: ok }, okLabel), h('button', { onclick: () => close(null) }, 'Cancel')));
+  });
 }

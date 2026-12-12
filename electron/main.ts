@@ -197,9 +197,14 @@ ipcMain.handle('projects:list', async (_e, dir: string) => {
   let names: string[] = [];
   try { names = await fs.readdir(dir); } catch { return null; }
   const out: { path: string; name: string; mtime: number; thumb: string | null }[] = [];
+  const dirs: { path: string; name: string }[] = [];
   for (const name of names) {
-    if (!/\.(vsmith|vox)$/i.test(name)) continue;
+    if (name.startsWith('.')) continue;
     const p = path.join(dir, name);
+    if (!/\.(vsmith|vox)$/i.test(name)) {
+      try { if ((await fs.stat(p)).isDirectory()) dirs.push({ path: p, name }); } catch { /* skip */ }
+      continue;
+    }
     try {
       const st = await fs.stat(p);
       if (!st.isFile()) continue;
@@ -221,8 +226,25 @@ ipcMain.handle('projects:list', async (_e, dir: string) => {
     } catch { /* unreadable file */ }
   }
   out.sort((a, b) => b.mtime - a.mtime);
-  return out;
+  dirs.sort((a, b) => a.name.localeCompare(b.name));
+  return { dirs, files: out };
 });
+
+ipcMain.handle('palettes:list', async (_e, dir: string) => {
+  try { return (await fs.readdir(dir)).filter((n) => /\.(png|gpl|hex|ase|json|txt|vox)$/i.test(n)).sort(); } catch { return []; }
+});
+
+// project-panel file operations
+ipcMain.handle('fs:mkdir', async (_e, p: string) => { await fs.mkdir(p, { recursive: false }); });
+ipcMain.handle('fs:rename', async (_e, from: string, to: string) => {
+  try { await fs.access(to); throw new Error('A file with that name already exists'); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
+  await fs.rename(from, to);
+});
+ipcMain.handle('fs:copy', async (_e, from: string, to: string) => { await fs.copyFile(from, to, 1 /* COPYFILE_EXCL */); });
+ipcMain.handle('fs:exists', async (_e, p: string) => fs.access(p).then(() => true, () => false));
+ipcMain.handle('fs:trash', async (_e, p: string) => { await shell.trashItem(p); });
+ipcMain.handle('shell:show', (_e, p: string) => { shell.showItemInFolder(p); });
+ipcMain.handle('shell:open-dir', (_e, p: string) => shell.openPath(p));
 
 ipcMain.handle('recent:add', (_e, p: string) => addRecent(p));
 ipcMain.handle('app:launch-file', () => launchFile);
@@ -232,5 +254,5 @@ ipcMain.on('app:close-confirmed', () => {
   allowClose = true;
   win?.close();
 });
-ipcMain.on('app:toggle-devtools', () => win?.webContents.toggleDevTools());
+ipcMain.on('app:toggle-devtools', () => { if (!app.isPackaged) win?.webContents.toggleDevTools(); });
 ipcMain.on('app:toggle-fullscreen', () => win?.setFullScreen(!win.isFullScreen()));

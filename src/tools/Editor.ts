@@ -267,7 +267,11 @@ export class Editor {
   }
 
   // ------------------------------------------------------------ pointer
+  /** false while the render view is showing */
+  enabled = true;
+
   private isToolButton(e: PointerEvent) {
+    if (!this.enabled) return false;
     if (e.button !== 0) return false;
     if (this.vp.cam.spaceHeld) return false;
     // Alt+Shift+left pans the camera (default preset); Alt+left orbits in Blender preset
@@ -349,6 +353,7 @@ export class Editor {
   }
 
   private move(e: PointerEvent) {
+    if (!this.enabled) return;
     if (e.target !== this.vp.canvas && !this.op) return;
     this.lastClient = { x: e.clientX, y: e.clientY };
     if (this.vp.cam.dragging) return;

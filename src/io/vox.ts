@@ -1,5 +1,6 @@
 import { Palette } from '../core/Palette';
 import { VoxelGrid } from '../core/VoxelGrid';
+import { defaultMaterials, type Material, type MatType } from '../core/Materials';
 import { BinReader, BinWriter } from './bin';
 
 /**
@@ -49,6 +50,7 @@ export interface VoxReadResult {
   grid: VoxelGrid;
   palette: Palette;
   models: number;
+  materials: Material[];
 }
 
 export function readVox(data: Uint8Array): VoxReadResult {
@@ -59,6 +61,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
   const nodes = new Map<number, Node>();
   let palette: Palette | null = null;
   let pendingSize: [number, number, number] | null = null;
+  const materials = defaultMaterials();
 
   const readChunk = (end: number) => {
     while (r.pos < end && r.left >= 12) {
@@ -86,6 +89,17 @@ export function readVox(data: Uint8Array): VoxReadResult {
           colors.push((R << 16) | (G << 8) | B);
         }
         palette = new Palette(colors);
+      } else if (id === 'MATL') {
+        const mid = r.i32();
+        const d = readDict(r);
+        if (mid > 0 && mid < 256) {
+          const types: Record<string, MatType> = { _diffuse: 'diffuse', _metal: 'metal', _glass: 'glass', _emit: 'emit', _blend: 'glass', _media: 'diffuse' };
+          const m = materials[mid];
+          m.type = types[d._type] ?? 'diffuse';
+          if (d._rough !== undefined) m.rough = Math.max(0, Math.min(1, +d._rough));
+          if (d._ior !== undefined) m.ior = 1 + Math.max(0, +d._ior);
+          if (d._emit !== undefined) m.emit = Math.max(0, +d._emit * Math.pow(10, +(d._flux ?? 0)) * 2);
+        }
       } else if (id === 'nTRN') {
         const nid = r.i32();
         const attrs = readDict(r);
@@ -173,7 +187,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
       }
     }
   }
-  return { grid, palette: pal, models: models.length };
+  return { grid, palette: pal, models: models.length, materials };
 }
 
 function writeString(w: BinWriter, s: string) {
@@ -199,7 +213,7 @@ function chunk(w: BinWriter, id: string, content: (w: BinWriter) => void) {
 
 export const VOX_TILE = 256;
 
-export function writeVox(grid: VoxelGrid, palette: Palette): Uint8Array {
+export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material[]): Uint8Array {
   // gather voxels in vox space, bucketed into 256³ tiles
   const tiles = new Map<string, { origin: [number, number, number]; vox: number[]; min: number[]; max: number[] }>();
   let gmin = [Infinity, Infinity, Infinity];
@@ -275,6 +289,17 @@ export function writeVox(grid: VoxelGrid, palette: Palette): Uint8Array {
       w.u8((c >> 16) & 255); w.u8((c >> 8) & 255); w.u8(c & 255); w.u8(255);
     }
   });
+  if (materials) {
+    for (let i = 1; i < 256; i++) {
+      const m = materials[i];
+      if (m.type === 'diffuse') continue;
+      const d: Record<string, string> = { _type: '_' + m.type };
+      if (m.type === 'metal') { d._metal = '1'; d._rough = String(m.rough); }
+      if (m.type === 'glass') { d._trans = '1'; d._rough = String(m.rough); d._ior = String(+(m.ior - 1).toFixed(3)); }
+      if (m.type === 'emit') { d._emit = String(Math.min(1, m.emit / 2)); d._flux = m.emit > 2 ? String(Math.ceil(Math.log10(m.emit / 2))) : '0'; }
+      chunk(w, 'MATL', (w) => { w.i32(i); writeDict(w, d); });
+    }
+  }
   w.setI32(childAt, w.pos - childStart);
   return w.result();
 }

@@ -1,9 +1,10 @@
 import { Bounds, type BoundsState } from './Bounds';
 import { FnCommand, History, VoxelEdit } from './History';
 import { Palette } from './Palette';
+import { DEFAULT_RENDER, defaultMaterials, sameMaterial, type Material, type RenderSettings } from './Materials';
 import { VoxelGrid, type Vec3 } from './VoxelGrid';
 
-export type ChangeKind = 'voxels' | 'palette' | 'bounds' | 'history' | 'selection' | 'file';
+export type ChangeKind = 'voxels' | 'palette' | 'bounds' | 'history' | 'selection' | 'file' | 'materials' | 'render';
 
 /** One open model: voxels, palette, size box, undo history and selection. */
 export class VoxDocument {
@@ -12,6 +13,10 @@ export class VoxDocument {
   bounds = new Bounds(this.grid);
   history = new History();
   selection = new Set<string>();
+  materials: Material[] = defaultMaterials();
+  render: RenderSettings = { ...DEFAULT_RENDER };
+  /** render settings changed since the last save (they're not in the undo history) */
+  extraDirty = false;
   filePath: string | null = null;
   /** native-format path used for Ctrl+S (null if the file was imported, e.g. .vox) */
   savePath: string | null = null;
@@ -155,6 +160,43 @@ export class VoxDocument {
     this.emit('voxels');
   }
 
+  // ---- materials (undoable; slider drags merge into one step) ----
+  private matMergeOpen = -1;
+  setMaterial(i: number, m: Material) {
+    const before = this.materials[i];
+    if (sameMaterial(before, m)) return;
+    const last = this.history.stack[this.history.index - 1] as FnCommand & { _matIdx?: number; _after?: Material };
+    if (last && last._matIdx === i && this.matMergeOpen === i && this.history.index === this.history.stack.length) {
+      last._after = { ...m };
+      this.materials[i] = { ...m };
+      this.emit('materials');
+      return;
+    }
+    const cmd = new FnCommand(
+      'Change material',
+      () => { this.materials[i] = { ...cmd._after! }; this.emit('materials'); },
+      () => { this.materials[i] = { ...before }; this.emit('materials'); },
+    ) as FnCommand & { _matIdx?: number; _after?: Material };
+    cmd._matIdx = i;
+    cmd._after = { ...m };
+    this.history.exec(cmd);
+    this.matMergeOpen = i;
+  }
+  sealMaterialEdit() {
+    this.matMergeOpen = -1;
+  }
+
+  setRender(patch: Partial<RenderSettings>) {
+    this.render = { ...this.render, ...patch };
+    this.extraDirty = true;
+    this.emit('render');
+    this.emit('history');
+  }
+
+  get dirty() {
+    return this.history.dirty || this.extraDirty;
+  }
+
   // ---- bounds ----
   setBounds(apply: () => void, label: string) {
     const before = this.bounds.state();
@@ -184,7 +226,10 @@ export class VoxDocument {
   }
 
   /** Replace everything (used by open/new). */
-  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState) {
+  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>) {
+    this.materials = materials ? materials.map((m) => ({ ...m })) : defaultMaterials();
+    this.render = { ...DEFAULT_RENDER, ...(render ?? {}) };
+    this.extraDirty = false;
     this.grid.clear();
     grid.forEach((x, y, z, v) => this.grid.set(x, y, z, v));
     this.palette = palette;
@@ -194,6 +239,8 @@ export class VoxDocument {
     this.history.clear();
     this.grid.markAllDirty();
     this.emitAll();
+    this.emit('materials');
+    this.emit('render');
     this.emit('file');
   }
 }

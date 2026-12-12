@@ -13,6 +13,8 @@ export interface PanelDef {
   grow?: boolean;
   /** extra buttons in the header */
   actions?: HTMLElement[];
+  /** only shown in this mode (default: always) */
+  mode?: 'model' | 'render';
 }
 
 export interface Layout {
@@ -98,7 +100,7 @@ export class Dock {
       chev, h('span', { class: 'dp-title' }, def.title),
       h('div', { class: 'dp-actions' }, ...(def.actions ?? [])),
     );
-    const panel = h('section', { class: 'dpanel' + (def.grow ? ' grow' : ''), 'data-id': def.id }, head, h('div', { class: 'dp-body' }, def.body));
+    const panel = h('section', { class: 'dpanel' + (def.grow ? ' grow' : ''), 'data-id': def.id, 'data-mode': def.mode ?? '' }, head, h('div', { class: 'dp-body' }, def.body));
     chev.addEventListener('click', () => this.toggle(def.id));
     head.addEventListener('dblclick', (e) => { if (!(e.target as HTMLElement).closest('button')) this.toggle(def.id); });
     head.addEventListener('dragstart', (e) => {
@@ -132,6 +134,19 @@ export class Dock {
       this.cols[name].append(p);
     }
     for (const [id, p] of this.panels) p.classList.toggle('collapsed', this.layout.collapsed.includes(id));
+  }
+
+  /** Show panels for one mode; columns with nothing visible collapse away. */
+  setMode(mode: 'model' | 'render') {
+    for (const p of this.panels.values()) {
+      const m = p.dataset.mode;
+      p.classList.toggle('mode-hidden', !!m && m !== mode);
+    }
+    for (const col of Object.values(this.cols)) {
+      const any = [...col.querySelectorAll<HTMLElement>(':scope > .dpanel')].some((p) => !p.classList.contains('mode-hidden'));
+      col.classList.toggle('empty', !any);
+      (col.nextElementSibling as HTMLElement | null)?.classList.toggle('empty', !any);
+    }
   }
 
   toggle(id: string) {
