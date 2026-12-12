@@ -7,7 +7,7 @@ import { DEFAULT_MATERIAL, defaultMaterials, sameMaterial, type Material, type M
 import { DEFAULT_EXPORT, exportGLB, exportOBJ, exportPLY, type MeshExportOptions } from '../io/mesh-export';
 import { isProject, readProject, writeProject } from '../io/native';
 import { detectFormat, exportPalette, importPalette, PALETTE_FORMATS, type PaletteFormat } from '../io/palette-io';
-import { readVox, writeVox, writeVoxScene, type VoxObject } from '../io/vox';
+import { readVox, writeVox, writeVoxScene, type VoxObject, type VoxLayer } from '../io/vox';
 import type { MousePreset } from '../render/OrbitCamera';
 import { Viewport } from '../render/Viewport';
 import { PathTracer } from '../render/PathTracer';
@@ -1578,6 +1578,7 @@ export class App {
     try {
       let grid: VoxelGrid, palette: Palette, bounds, mats: Material[] | undefined, render: Partial<RenderSettings> | undefined, notes: string[] | undefined;
       let objects: VoxObject[] | undefined;
+      let layers: VoxLayer[] | undefined;
       if (isProject(data)) {
         const p = await readProject(data);
         ({ grid, palette, bounds } = p);
@@ -1589,13 +1590,14 @@ export class App {
       } else if (/\.vox$/i.test(name)) {
         const r = readVox(data);
         ({ grid, palette, objects } = r);
+        layers = r.layers;
         mats = r.materials;
         notes = r.notes;
         bounds = r.extra?.bounds as typeof bounds;
         render = r.extra?.render as Partial<RenderSettings> | undefined;
         this.doc.savePath = path;
       } else throw new Error('Unsupported file type');
-      this.doc.load(grid, palette, bounds, mats, render, notes, objects);
+      this.doc.load(grid, palette, bounds, mats, render, notes, objects, layers);
       this.doc.filePath = path;
       this.ed.cancelOp();
       await this.api.addRecent(path);
@@ -1640,7 +1642,7 @@ export class App {
   private async writeProjectTo(p: string) {
     try {
       const bytes = /\.vox$/i.test(p)
-        ? writeVoxScene(this.doc.objects, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render }, this.doc.paletteNotes)
+        ? writeVoxScene(this.doc.objects, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render }, this.doc.paletteNotes, this.doc.layers)
         : await this.projectBytes(true);
       await this.api.writeFile(p, bytes, true);
       this.doc.savePath = p;
@@ -1883,7 +1885,7 @@ export class App {
     this.doc.redo();
   }
   frame() {
-    this.vp.frameBox(this.doc.bounds.box() ?? this.doc.grid.bounds());
+    this.vp.frameBox(this.doc.objects.length > 1 ? this.doc.merged().bounds() : this.doc.bounds.box() ?? this.doc.grid.bounds());
   }
   toggleOrtho() {
     this.setOrtho(!this.vp.cam.orthographic);

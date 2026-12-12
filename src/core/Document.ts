@@ -7,7 +7,11 @@ import { VoxelGrid, type Vec3 } from './VoxelGrid';
 export type ChangeKind = 'voxels' | 'palette' | 'bounds' | 'history' | 'selection' | 'file' | 'materials' | 'render' | 'objects';
 
 /** One part of the model (a limb, a door…). Voxels are in world coordinates. */
-export interface SceneObject { id: number; name: string; grid: VoxelGrid; visible: boolean }
+export interface SceneObject {
+  id: number; name: string; grid: VoxelGrid; visible: boolean;
+  /** kept from the opened file and written back */
+  layer?: number; layerHidden?: boolean; rot?: number[][];
+}
 let nextObjId = 1;
 export function newObject(name: string, grid = new VoxelGrid(), visible = true): SceneObject {
   return { id: nextObjId++, name, grid, visible };
@@ -17,6 +21,8 @@ export function newObject(name: string, grid = new VoxelGrid(), visible = true):
 export class VoxDocument {
   /** the object being edited (all editing tools work on this grid) */
   grid = new VoxelGrid();
+  /** file layers (names, colours, hidden), written back on save */
+  layers: { id: number; attrs: Record<string, string> }[] = [];
   objects: SceneObject[] = [newObject('', this.grid)];
   palette = new Palette();
   bounds = new Bounds(this.grid);
@@ -264,7 +270,7 @@ export class VoxDocument {
   duplicateObject(i = this.active) {
     const src = this.objects[i];
     if (!src) return;
-    const o = newObject(this.uniqueName(src.name || 'obj'), src.grid.clone(), src.visible);
+    const o: SceneObject = { ...newObject(this.uniqueName(src.name || 'obj'), src.grid.clone(), src.visible), layer: src.layer, rot: src.rot };
     const list = this.objects.slice();
     list.splice(i + 1, 0, o);
     this.objectsCmd('Duplicate object', list, o);
@@ -336,19 +342,21 @@ export class VoxDocument {
   }
 
   /** Replace everything (used by open/new). */
-  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[], objects?: { name: string; grid: VoxelGrid; visible: boolean }[]) {
+  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[], objects?: { name: string; grid: VoxelGrid; visible: boolean; layer?: number; layerHidden?: boolean; rot?: number[][] }[], layers?: { id: number; attrs: Record<string, string> }[]) {
+    this.layers = layers ?? [];
     this.paletteNotes = notes ? notes.slice() : [];
     this.materials = materials ? materials.map((m) => ({ ...m })) : defaultMaterials();
     this.render = { ...DEFAULT_RENDER, ...(render ?? {}) };
     this.extraDirty = false;
     if (objects && objects.length > 1) {
-      this.objects = objects.map((o) => newObject(o.name, o.grid, o.visible));
+      this.objects = objects.map((o) => ({ ...newObject(o.name, o.grid, o.visible), layer: o.layer, layerHidden: o.layerHidden, rot: o.rot }));
     } else {
       const g = new VoxelGrid();
       (objects?.[0]?.grid ?? grid).forEach((x, y, z, v) => g.set(x, y, z, v));
       this.objects = [newObject(objects?.[0]?.name ?? '', g)];
     }
-    this.grid = this.objects[0].grid;
+    // start on the first part you can see
+    this.grid = (this.objects.find((o) => o.visible) ?? this.objects[0]).grid;
     this.bounds.grid = this.grid;
     this.palette = palette;
     if (bounds) this.bounds.setState(bounds);

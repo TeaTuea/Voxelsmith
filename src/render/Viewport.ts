@@ -65,7 +65,7 @@ export class Viewport {
 
     this.cam = new OrbitCamera(canvas, () => this.requestRender());
     this.cam.pivotHint = () => {
-      const b = this.doc.grid.bounds();
+      const b = this.doc.objects.length > 1 ? this.doc.merged().bounds() : this.doc.grid.bounds();
       return b ? new THREE.Vector3((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2) : null;
     };
 
