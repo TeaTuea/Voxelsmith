@@ -142,12 +142,14 @@ export function readVox(data: Uint8Array): VoxReadResult {
         const nid = r.i32();
         const attrs = readDict(r);
         const n = r.i32();
-        const ms: number[] = [];
+        // animated shapes list one model per frame (_f): keep only the first frame
+        let first: { m: number; f: number } | null = null;
         for (let i = 0; i < n; i++) {
-          ms.push(r.i32());
-          readDict(r);
+          const m = r.i32();
+          const f = +(readDict(r)._f ?? 0);
+          if (!first || f < first.f) first = { m, f };
         }
-        nodes.set(nid, { type: 'SHP', attrs, models: ms });
+        nodes.set(nid, { type: 'SHP', attrs, models: first ? [first.m] : [] });
       }
       r.pos = contentEnd + childSize;
     }
