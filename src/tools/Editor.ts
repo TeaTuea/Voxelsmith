@@ -25,8 +25,8 @@ interface Floating {
 
 type Op =
   | { kind: 'stroke'; axis: number; layer: number; visited: Set<string>; last: Vec3 | null }
-  | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3 }
-  | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number }
+  | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3; clickMode?: boolean; downX: number; downY: number }
+  | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number; clickMode?: boolean; downX: number; downY: number }
   | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
   | { kind: 'select'; x0: number; y0: number; x1: number; y1: number; mode: 'replace' | 'add' | 'sub' }
   | { kind: 'floatDrag'; axis: number; value: number; start: THREE.Vector3; startOffset: Vec3; moved: boolean };
@@ -107,8 +107,8 @@ export class Editor {
     const verb = { add: 'add', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
       voxel: `Click or drag to ${verb} voxels (dragging stays on one layer)`,
-      box: `Drag a rectangle, then move up/down for height and click to ${verb}`,
-      line: `Drag to draw a line of voxels`,
+      box: `Drag (or click, then click again) to ${verb} a rectangle · hold Shift when finishing to give it height`,
+      line: `Drag (or click, then click again) to draw a line of voxels`,
       face: this.action === 'paint' ? 'Click a surface to paint the whole flat face' : `Click a surface (drag to ${this.action === 'add' ? 'extrude' : 'dig'} several layers)`,
       fill: this.action === 'add' ? 'Click to fill an enclosed flat area inside the model size' : `Click to ${verb} all connected voxels of the same colour`,
     };
@@ -269,6 +269,7 @@ export class Editor {
   // ------------------------------------------------------------ pointer
   private isToolButton(e: PointerEvent) {
     if (e.button !== 0) return false;
+    if (this.vp.cam.spaceHeld) return false;
     // Alt+Shift+left pans the camera (default preset); Alt+left orbits in Blender preset
     if (e.altKey && e.shiftKey) return false;
     if (e.altKey && this.vp.cam.preset === 'blender') return false;
@@ -284,6 +285,9 @@ export class Editor {
 
     // box height phase: click confirms
     if (this.op?.kind === 'box' && this.op.phase === 'height') { this.commitBox(); return; }
+    // click-click mode: second click finishes the shape
+    if (this.op?.kind === 'box' && this.op.clickMode) { this.finishRect(e.shiftKey); return; }
+    if (this.op?.kind === 'line' && this.op.clickMode) { this.commitLine(); return; }
 
     if (e.altKey || this.tool === 'pick') {
       const h = this.vp.pick(e.clientX, e.clientY, false);
@@ -318,12 +322,12 @@ export class Editor {
         this.op = {
           kind: 'box', phase: 'rect', a: t, b: t, axis, height: 1,
           dir: this.action === 'add' ? h.normal[axis] : -h.normal[axis],
-          origin: new THREE.Vector3(),
+          origin: new THREE.Vector3(), downX: e.clientX, downY: e.clientY,
         };
         this.previewOp();
         break;
       case 'line':
-        this.op = { kind: 'line', a: t, b: t, axis, layer: t[axis] };
+        this.op = { kind: 'line', a: t, b: t, axis, layer: t[axis], downX: e.clientX, downY: e.clientY };
         this.previewOp();
         break;
       case 'face': {
@@ -432,22 +436,20 @@ export class Editor {
         this.op = null;
         break;
       case 'box':
-        if (op.phase === 'rect') {
-          op.phase = 'height';
-          op.origin = new THREE.Vector3(
-            (op.a[0] + op.b[0]) / 2 + 0.5, (op.a[1] + op.b[1]) / 2 + 0.5, (op.a[2] + op.b[2]) / 2 + 0.5,
-          );
-          this.updateHint();
+        if (op.phase === 'rect' && !op.clickMode) {
+          // a plain click (no drag) starts click-click mode: the next click sets the far corner
+          if (Math.hypot(e.clientX - op.downX, e.clientY - op.downY) < 5) {
+            op.clickMode = true;
+            this.onHint('Click again to set the opposite corner (hold Shift on that click to add height) · Esc cancels');
+          } else this.finishRect(e.shiftKey);
         }
         break;
-      case 'line': {
-        this.doc.begin('Line');
-        for (const p of Editor.line(op.a, op.b)) this.apply(p);
-        this.doc.end();
-        this.op = null;
-        this.vp.setGhost([]);
+      case 'line':
+        if (!op.clickMode && Math.hypot(e.clientX - op.downX, e.clientY - op.downY) < 5) {
+          op.clickMode = true;
+          this.onHint('Click again to set the end of the line · Esc cancels');
+        } else if (!op.clickMode) this.commitLine();
         break;
-      }
       case 'face': {
         const n = [0, 0, 0];
         n[op.axis] = op.dir;
@@ -486,7 +488,7 @@ export class Editor {
       const [lo, hi] = this.boxCells(op);
       this.vp.setPreviewBox(lo, hi, col, ACTION_COLOR[this.action]);
       const d = [hi[0] - lo[0] + 1, hi[1] - lo[1] + 1, hi[2] - lo[2] + 1];
-      if (op.phase === 'rect') this.onHint(`Box ${d.join(' × ')} — release, then set height`);
+      if (op.phase === 'rect') this.onHint(`Box ${d.join(' × ')}${op.clickMode ? ' — click to finish' : ' — release to finish'} (hold Shift to add height)`);
       // mirrored boxes
       const ghosts: GhostVoxel[] = [];
       if (this.mirror.some(Boolean)) {
@@ -512,6 +514,28 @@ export class Editor {
       }
       this.vp.setGhost(this.ghostOf(cells.slice(0, 300_000), col), this.action === 'erase' ? 0.6 : 0.5);
     }
+  }
+
+  /** Rectangle done: commit a 1-thick box, or with Shift go on to pick a height. */
+  private finishRect(shift: boolean) {
+    const op = this.op;
+    if (op?.kind !== 'box') return;
+    if (!shift) { this.commitBox(); return; }
+    op.phase = 'height';
+    op.clickMode = false;
+    op.origin = new THREE.Vector3((op.a[0] + op.b[0]) / 2 + 0.5, (op.a[1] + op.b[1]) / 2 + 0.5, (op.a[2] + op.b[2]) / 2 + 0.5);
+    this.updateHint();
+  }
+
+  private commitLine() {
+    const op = this.op;
+    if (op?.kind !== 'line') return;
+    this.doc.begin('Line');
+    for (const p of Editor.line(op.a, op.b)) this.apply(p);
+    this.doc.end();
+    this.op = null;
+    this.vp.setGhost([]);
+    this.updateHint();
   }
 
   private commitBox() {

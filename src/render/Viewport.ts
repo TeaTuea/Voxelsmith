@@ -44,6 +44,7 @@ export class Viewport {
   private needsRender = true;
   private raycaster = new THREE.Raycaster();
   groundY = 0;
+  onCameraChange: () => void = () => {};
   showGrid = true;
 
   constructor(public canvas: HTMLCanvasElement, public doc: VoxDocument) {
@@ -350,7 +351,7 @@ export class Viewport {
 
   private frame() {
     this.syncMeshes();
-    if (this.cam.update()) this.needsRender = true;
+    if (this.cam.update()) { this.needsRender = true; this.onCameraChange(); }
     if (!this.needsRender) return;
     this.needsRender = false;
     this.renderer.render(this.scene, this.cam.camera);
@@ -481,6 +482,11 @@ export class Viewport {
   screenshot(): string {
     this.renderer.render(this.scene, this.cam.camera);
     return this.canvas.toDataURL('image/png');
+  }
+
+  setSelectionVisible(v: boolean) {
+    this.selMesh.visible = this.selEdges.visible = v;
+    this.requestRender();
   }
 
   /** Temporarily hide helpers (grid, cursor, bounds) e.g. for clean renders. */

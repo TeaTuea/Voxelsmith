@@ -65,6 +65,7 @@ function createWindow() {
     if (process.env.VSMITH_SCREENSHOT && level >= 2) console.log('[renderer]', message);
   });
   win.on('blur', () => win?.webContents.send('app:blur'));
+  win.on('focus', () => win?.webContents.send('app:focus'));
   win.on('closed', () => (win = null));
 }
 
@@ -175,6 +176,49 @@ ipcMain.handle('recent:get', async () => {
   } catch {
     return [];
   }
+});
+
+ipcMain.handle('projects:default-dir', async () => {
+  const d = path.join(app.getPath('documents'), 'Voxelsmith');
+  await fs.mkdir(d, { recursive: true });
+  return d;
+});
+
+ipcMain.handle('dialog:open-dir', async (_e, title?: string, defaultPath?: string) => {
+  const r = await dialog.showOpenDialog(win!, { title, defaultPath, properties: ['openDirectory', 'createDirectory'] });
+  return r.canceled ? null : r.filePaths[0] ?? null;
+});
+
+/** List models in a folder, newest first, with the thumbnail stored in .vsmith headers. */
+ipcMain.handle('projects:list', async (_e, dir: string) => {
+  let names: string[] = [];
+  try { names = await fs.readdir(dir); } catch { return null; }
+  const out: { path: string; name: string; mtime: number; thumb: string | null }[] = [];
+  for (const name of names) {
+    if (!/\.(vsmith|vox)$/i.test(name)) continue;
+    const p = path.join(dir, name);
+    try {
+      const st = await fs.stat(p);
+      if (!st.isFile()) continue;
+      let thumb: string | null = null;
+      if (/\.vsmith$/i.test(name)) {
+        const fh = await fs.open(p, 'r');
+        try {
+          const head = Buffer.alloc(12);
+          await fh.read(head, 0, 12, 0);
+          const len = head.readUInt32LE(8);
+          if (head.toString('latin1', 0, 8) === 'VSMITH01' && len < 4_000_000) {
+            const jb = Buffer.alloc(len);
+            await fh.read(jb, 0, len, 12);
+            thumb = JSON.parse(jb.toString('utf8'))?.extra?.thumb ?? null;
+          }
+        } finally { await fh.close(); }
+      }
+      out.push({ path: p, name, mtime: st.mtimeMs, thumb });
+    } catch { /* unreadable file */ }
+  }
+  out.sort((a, b) => b.mtime - a.mtime);
+  return out;
 });
 
 ipcMain.handle('recent:add', (_e, p: string) => addRecent(p));

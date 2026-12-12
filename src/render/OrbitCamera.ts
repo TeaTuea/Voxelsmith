@@ -17,6 +17,9 @@ export class OrbitCamera {
   pitch = 0.6;
   dist = 40;
   preset: MousePreset = 'default';
+  /** Space held: left-drag orbits, Shift+Space+left-drag pans (handy on touchpads) */
+  spaceHeld = false;
+  invertY = false;
   private aspect = 1;
   private drag: null | { mode: 'orbit' | 'pan'; x: number; y: number } = null;
   private changed = true;
@@ -48,6 +51,7 @@ export class OrbitCamera {
 
   /** Returns 'orbit' | 'pan' | null for this pointer event under the active preset. */
   private modeFor(e: PointerEvent): 'orbit' | 'pan' | null {
+    if (this.spaceHeld && e.button === 0) return e.shiftKey ? 'pan' : 'orbit';
     if (this.preset === 'blender') {
       if (e.button === 1) return e.shiftKey ? 'pan' : 'orbit';
       if (e.button === 2) return 'pan';
@@ -75,7 +79,7 @@ export class OrbitCamera {
     this.drag.y = e.clientY;
     if (this.drag.mode === 'orbit') {
       this.yaw -= dx * 0.008;
-      this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.008));
+      this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.008 * (this.invertY ? -1 : 1)));
     } else {
       const h = this.el.clientHeight || 1;
       const worldPerPx = this.orthographic
@@ -97,6 +101,34 @@ export class OrbitCamera {
     this.anim = null;
     this.changed = true;
     this.onChange();
+  }
+
+  /** Drive the camera from outside (navigation widget). */
+  orbitBy(dx: number, dy: number) {
+    this.anim = null;
+    this.yaw -= dx * 0.008;
+    this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.008 * (this.invertY ? -1 : 1)));
+    this.markChanged();
+  }
+  panBy(dx: number, dy: number) {
+    this.anim = null;
+    const h = this.el.clientHeight || 1;
+    const worldPerPx = (2 * this.dist * Math.tan((this.persp.fov * Math.PI) / 360)) / h;
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0);
+    const up = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 1);
+    this.target.addScaledVector(right, -dx * worldPerPx).addScaledVector(up, dy * worldPerPx);
+    this.markChanged();
+  }
+  zoomBy(f: number) {
+    this.anim = null;
+    this.dist = Math.max(1, Math.min(5000, this.dist * f));
+    this.markChanged();
+  }
+
+  finishAnimation() {
+    if (this.anim) { this.anim.t = 1; this.update(); }
+    this.changed = true;
+    this.update();
   }
 
   frame(center: THREE.Vector3, radius: number) {

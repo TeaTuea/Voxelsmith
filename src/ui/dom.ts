@@ -122,3 +122,27 @@ export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTML
 document.addEventListener('mousedown', (e) => {
   if (openMenu && !openMenu.contains(e.target as Node) && !(e.target as HTMLElement).closest('.menubar button')) closeMenus();
 });
+
+export interface AskOptions {
+  type?: string;
+  title?: string;
+  message: string;
+  detail?: string;
+  buttons: string[];
+  defaultId?: number;
+  cancelId?: number;
+}
+
+/** In-app message box (replaces the system one so all text stays in one language and style). */
+export async function ask(o: AskOptions): Promise<number> {
+  const r = await modal<number>(o.title ?? '', (close) =>
+    h('div', { class: 'modal-body ask' },
+      h('p', { class: 'ask-msg' }, o.message),
+      o.detail ? h('p', { class: 'note', style: { whiteSpace: 'pre-line' } }, o.detail) : null,
+      h('div', { class: 'modal-foot' },
+        ...o.buttons.map((b, i) => h('button', { class: i === (o.defaultId ?? 0) ? 'primary' : '', autofocus: i === (o.defaultId ?? 0), onclick: () => close(i) }, b)),
+      ),
+    ),
+  );
+  return r ?? o.cancelId ?? o.buttons.length - 1;
+}

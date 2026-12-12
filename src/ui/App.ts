@@ -10,8 +10,10 @@ import type { MousePreset } from '../render/OrbitCamera';
 import { Viewport } from '../render/Viewport';
 import { Editor, type Action, type Brush } from '../tools/Editor';
 import { ColorPicker } from './ColorPicker';
-import { closeMenus, h, icon, modal, showMenu, toast, type MenuEntry } from './dom';
+import { ask, closeMenus, h, icon, modal, showMenu, toast, type MenuEntry } from './dom';
 import { ICONS } from './icons';
+import { Dock } from './Dock';
+import { NavGizmo } from './NavGizmo';
 
 declare global {
   interface Window { api: Api }
@@ -22,8 +24,9 @@ interface Settings {
   autosaveSec: number;
   showGrid: boolean;
   xraySelect: boolean;
+  invertY: boolean;
 }
-const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true };
+const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false };
 
 const MODEL_FILTERS = [
   { name: 'Voxel models', extensions: ['vsmith', 'vox'] },
@@ -50,12 +53,22 @@ export class App {
 
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
+  dock = new Dock({
+    left: ['palette', 'colour', 'tools'],
+    right: ['projects', 'model', 'selection', 'history'],
+    collapsed: [],
+    widths: { left: 272, right: 272 },
+  });
+  projectsDir = localStorage.getItem('projectsDir') || '';
 
   constructor(root: HTMLElement) {
     this.settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('settings') || '{}') };
     this.buildLayout(root);
     this.vp = new Viewport(this.el.canvas as HTMLCanvasElement, this.doc);
     this.ed = new Editor(this.doc, this.vp);
+    const nav = new NavGizmo(this.vp.cam);
+    this.el.canvas.parentElement!.append(nav.el);
+    this.vp.onCameraChange = () => nav.draw();
     this.ed.onChange = () => this.queue('editor');
     this.ed.onHint = (s) => (this.el.hint.textContent = s);
     this.ed.onToast = toast;
@@ -66,8 +79,7 @@ export class App {
       this.queue(k);
     });
 
-    this.buildTools();
-    this.buildRight();
+    this.buildPanels();
     this.bindKeys();
     this.bindPicker();
     this.vp.frameBox(null);
@@ -77,6 +89,8 @@ export class App {
     this.api.onCloseRequested(() => this.requestClose());
     this.api.onBlur(() => this.autosave(true));
     this.api.onOpenPath((p) => this.openPath(p));
+    this.api.onFocus(() => this.refreshProjects());
+    this.refreshProjects();
     setInterval(() => this.autosave(false), 5000);
     this.startup();
   }
@@ -115,8 +129,6 @@ export class App {
     this.el.redoBtn = h('button', { class: 'icon-btn', title: `Redo (${MOD}+Shift+Z)`, onclick: () => this.redo() }, icon(ICONS.redo));
     const header = h('header', { class: 'topbar' }, menubar, h('div', { class: 'top-mid' }, this.el.undoBtn, this.el.redoBtn, this.el.title), this.el.size);
 
-    this.el.left = h('aside', { class: 'panel left' });
-    this.el.right = h('aside', { class: 'panel right' });
     this.el.canvas = h('canvas', { class: 'view-canvas', tabindex: 0 });
     this.el.floatBar = h('div', { class: 'float-bar' });
     this.el.views = this.buildViewButtons();
@@ -127,7 +139,7 @@ export class App {
     this.el.hoverInfo = h('span', { class: 'st-hover' });
     this.el.count = h('span', { class: 'st-count' });
     const status = h('footer', { class: 'statusbar' }, this.el.hint, this.el.hoverInfo, this.el.count);
-    root.append(header, h('div', { class: 'workspace' }, this.el.left, main, this.el.right), status);
+    root.append(header, h('div', { class: 'workspace' }, this.dock.left, this.dock.splitter('left'), main, this.dock.splitter('right'), this.dock.right), status);
   }
 
   private buildViewButtons() {
@@ -144,10 +156,11 @@ export class App {
     );
   }
 
-  private seg<T extends string>(items: [T, string, string, string][], get: () => T | null, set: (v: T) => void, cls = '') {
-    const wrap = h('div', { class: 'seg ' + cls });
+  /** Square icon tiles with a small label; one is active at a time. */
+  private tiles<T extends string>(items: [T, string, string, string][], get: () => T | null, set: (v: T) => void, cls = '') {
+    const wrap = h('div', { class: 'tiles ' + cls });
     const btns = items.map(([v, label, ico, key]) => {
-      const b = h('button', { 'data-v': v, title: `${label} (${key})`, onclick: () => set(v) }, icon(ico), h('span', null, label), h('kbd', null, key));
+      const b = h('button', { 'data-v': v, title: `${label}  (${key})`, onclick: () => set(v) }, icon(ico), h('span', null, label));
       wrap.append(b);
       return b;
     });
@@ -157,96 +170,97 @@ export class App {
 
   private syncers: (() => void)[] = [];
 
-  private buildTools() {
-    const L = this.el.left;
-    const action = this.seg<Action>(
-      [['add', 'Add', ICONS.add, 'A'], ['erase', 'Erase', ICONS.erase, 'E'], ['paint', 'Paint', ICONS.paint, 'P']],
-      () => (this.ed.tool === 'brush' ? this.ed.action : null), (v) => this.ed.setAction(v), 'col',
-    );
-    const brush = this.seg<Brush>(
-      [['voxel', 'Voxel', ICONS.voxel, '1'], ['box', 'Box', ICONS.box, '2'], ['line', 'Line', ICONS.line, '3'], ['face', 'Face', ICONS.face, '4'], ['fill', 'Fill', ICONS.fill, '5']],
-      () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'col',
-    );
-    const other = this.seg<'select' | 'pick'>(
-      [['select', 'Select', ICONS.select, 'S'], ['pick', 'Pick colour', ICONS.pick, 'I']],
-      () => (this.ed.tool === 'brush' ? null : this.ed.tool), (v) => this.ed.setTool(v), 'col',
-    );
-    const mirrorBtns = ['X', 'Y', 'Z'].map((a, i) =>
-      h('button', { class: 'mirror-' + a.toLowerCase(), title: `Mirror across ${a}`, onclick: () => this.ed.toggleMirror(i) }, a),
-    );
-    const mirror = h('div', { class: 'row' },
-      h('div', { class: 'seg mini' }, ...mirrorBtns),
-      h('button', { class: 'small', title: 'Put the mirror planes through the centre of the model', onclick: () => this.ed.centerMirror() }, 'Center'),
-    );
-    this.el.selInfo = h('div', { class: 'sel-info' });
-    const selBtns = h('div', { class: 'btn-grid' },
-      h('button', { title: `Copy (${MOD}+C)`, onclick: () => this.ed.copy() }, 'Copy'),
-      h('button', { title: `Cut (${MOD}+X)`, onclick: () => this.ed.cut() }, 'Cut'),
-      h('button', { title: `Paste (${MOD}+V)`, onclick: () => this.ed.paste() }, 'Paste'),
-      h('button', { title: 'Move selection (M)', onclick: () => this.ed.moveSelection() }, 'Move'),
-      h('button', { title: `Duplicate (${MOD}+D)`, onclick: () => this.ed.duplicate() }, 'Duplicate'),
-      h('button', { title: 'Delete selection (Del)', onclick: () => this.ed.deleteSelection() }, 'Delete'),
-      h('button', { title: 'Paint selection with the active colour', onclick: () => this.ed.paintSelection() }, 'Paint'),
-      h('button', { title: 'Clear selection (Esc)', onclick: () => this.ed.selectNone() }, 'Deselect'),
-    );
-    const xray = h('input', { type: 'checkbox', checked: this.settings.xraySelect, onchange: (e: Event) => {
-      this.settings.xraySelect = (e.target as HTMLInputElement).checked;
-      this.saveSettings();
-    } });
-    L.append(
-      h('section', null, h('h3', null, 'Action'), action.el),
-      h('section', null, h('h3', null, 'Brush'), brush.el),
-      h('section', null, h('h3', null, 'Tools'), other.el),
-      h('section', null, h('h3', null, 'Mirror'), mirror),
-      h('section', null, h('h3', null, 'Selection'), this.el.selInfo, selBtns,
-        h('label', { class: 'check', title: 'Box select also picks voxels hidden behind others' }, xray, 'Select through model')),
-    );
-    this.syncers.push(action.sync, brush.sync, other.sync, () => {
-      mirrorBtns.forEach((b, i) => b.classList.toggle('on', this.ed.mirror[i]));
-    });
-  }
-
-  private buildRight() {
-    const R = this.el.right;
-    // palette
+  private buildPanels() {
+    const D = this.dock;
+    // ---- palette
     this.el.palGrid = h('div', { class: 'pal-grid', role: 'listbox', 'aria-label': 'Palette' });
     for (let i = 1; i < 256; i++) {
       const sw = h('button', { class: 'sw', 'data-i': i, draggable: true, title: '' });
       sw.addEventListener('click', () => this.ed.setColor(i));
       sw.addEventListener('contextmenu', (e) => { e.preventDefault(); this.swatchMenu(i, e.clientX, e.clientY); });
-      sw.addEventListener('dragstart', (e) => e.dataTransfer!.setData('text/x-swatch', String(i)));
-      sw.addEventListener('dragover', (e) => e.preventDefault());
+      sw.addEventListener('dragstart', (e) => { e.stopPropagation(); e.dataTransfer!.setData('text/x-swatch', String(i)); });
+      sw.addEventListener('dragover', (e) => { if (e.dataTransfer!.types.includes('text/x-swatch')) e.preventDefault(); });
       sw.addEventListener('drop', (e) => {
-        e.preventDefault();
         const from = +(e.dataTransfer!.getData('text/x-swatch') || 0);
-        if (from && from !== i) this.swapColors(from, i);
+        if (!from) return;
+        e.preventDefault();
+        e.stopPropagation();
+        if (from !== i) this.swapColors(from, i);
       });
       this.el.palGrid.append(sw);
     }
     this.el.activeIdx = h('span', { class: 'active-idx' });
-    const palHead = h('div', { class: 'sec-head' },
-      h('h3', null, 'Palette'),
-      h('div', { class: 'sec-actions' },
+    D.add({
+      id: 'palette', title: 'Palette',
+      actions: [
         h('button', { class: 'small', title: 'Load a palette from PNG, GPL, HEX, ASE, JSON, TXT or a .vox file', onclick: () => this.importPaletteDialog() }, 'Import'),
         h('button', { class: 'small', title: 'Save the palette as PNG, GPL, HEX, ASE, JSON or TXT', onclick: () => this.exportPaletteDialog() }, 'Export'),
         h('button', { class: 'small', title: 'More palette actions', onclick: (e: MouseEvent) => this.paletteMenu(e) }, '⋯'),
-      ),
+      ],
+      body: h('div', null, this.el.palGrid,
+        h('div', { class: 'pal-foot' }, this.el.activeIdx, h('small', null, 'Drag to swap · right-click'))),
+    });
+
+    // ---- colour
+    D.add({ id: 'colour', title: 'Colour', body: this.picker.el });
+
+    // ---- tools
+    const action = this.tiles<Action>(
+      [['add', 'Add', ICONS.add, 'A'], ['erase', 'Erase', ICONS.erase, 'E'], ['paint', 'Paint', ICONS.paint, 'P']],
+      () => (this.ed.tool === 'brush' ? this.ed.action : null), (v) => this.ed.setAction(v), 'wide3',
     );
-    R.append(h('section', { class: 'pal-sec' }, palHead, this.el.palGrid,
-      h('div', { class: 'pal-foot' }, this.el.activeIdx, h('small', null, 'Drag to swap · right-click for more'))));
+    const brush = this.tiles<Brush>(
+      [['voxel', 'Voxel', ICONS.voxel, '1'], ['box', 'Box', ICONS.box, '2'], ['line', 'Line', ICONS.line, '3'], ['face', 'Face', ICONS.face, '4'], ['fill', 'Fill', ICONS.fill, '5']],
+      () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'five',
+    );
+    const other = this.tiles<'select' | 'pick'>(
+      [['select', 'Select', ICONS.select, 'S'], ['pick', 'Pick', ICONS.pick, 'I or Alt+click']],
+      () => (this.ed.tool === 'brush' ? null : this.ed.tool), (v) => this.ed.setTool(v), 'two',
+    );
+    const mirrorBtns = ['X', 'Y', 'Z'].map((a, i) =>
+      h('button', { class: 'mirror-' + a.toLowerCase(), title: `Mirror across ${a}`, onclick: () => this.ed.toggleMirror(i) }, a),
+    );
+    D.add({
+      id: 'tools', title: 'Tools',
+      body: h('div', { class: 'tools' },
+        h('div', { class: 'lbl' }, 'Mode'), action.el,
+        h('div', { class: 'lbl' }, 'Brush'), brush.el,
+        h('div', { class: 'tools-row' },
+          other.el,
+          h('div', { class: 'mirror' },
+            h('div', { class: 'lbl' }, 'Mirror'),
+            h('div', { class: 'mirror-btns' }, ...mirrorBtns,
+              h('button', { title: 'Put the mirror planes through the centre of the model', onclick: () => this.ed.centerMirror() }, '⌖')),
+          ),
+        ),
+      ),
+    });
+    this.syncers.push(action.sync, brush.sync, other.sync, () => {
+      mirrorBtns.forEach((b, i) => b.classList.toggle('on', this.ed.mirror[i]));
+    });
 
-    R.append(h('section', null, h('h3', null, 'Colour'), this.picker.el));
+    // ---- projects
+    this.el.projList = h('div', { class: 'proj-list' });
+    this.el.projDir = h('button', { class: 'proj-dir', title: 'Change the projects folder', onclick: () => this.chooseProjectsDir() });
+    D.add({
+      id: 'projects', title: 'Projects', grow: true,
+      actions: [
+        h('button', { class: 'small', title: 'New model', onclick: () => this.newDoc() }, 'New'),
+        h('button', { class: 'small', title: 'Refresh', onclick: () => this.refreshProjects() }, '⟳'),
+      ],
+      body: h('div', { class: 'proj' }, this.el.projDir, this.el.projList),
+    });
 
-    // model size
+    // ---- model size
     this.el.modeAuto = h('button', { title: 'Size follows what you build', onclick: () => this.setBoundsMode('auto') }, 'Auto-fit');
     this.el.modeFixed = h('button', { title: 'Lock to a size you type; edits outside are blocked', onclick: () => this.setBoundsMode('manual') }, 'Fixed');
-    const dimIn = (i: number) => {
-      const inp = h('input', { type: 'number', min: 1, class: 'dim', 'aria-label': ['Width (X)', 'Height (Y)', 'Depth (Z)'][i], title: ['Width (X)', 'Height (Y)', 'Depth (Z)'][i] });
+    const dimInputs = [0, 1, 2].map((i) => {
+      const t = ['Width (X)', 'Height (Y)', 'Depth (Z)'][i];
+      const inp = h('input', { type: 'number', min: 1, class: 'dim', 'aria-label': t, title: t });
       inp.addEventListener('change', () => this.resizeFromInputs());
       return inp;
-    };
+    });
     this.el.dims = h('div', { class: 'dims' });
-    const dimInputs = [0, 1, 2].map(dimIn);
     dimInputs.forEach((d, i) => this.el.dims.append(h('label', null, ['W', 'H', 'D'][i], d)));
     (this.el as unknown as { dimInputs: HTMLInputElement[] }).dimInputs = dimInputs;
     this.el.anchor = h('select', { title: 'Which side stays put when you resize' },
@@ -254,22 +268,105 @@ export class App {
       h('option', { value: 'min' }, 'Grow from corner'),
     );
     this.el.sizeNote = h('div', { class: 'note' });
-    R.append(h('section', null,
-      h('h3', null, 'Model size'),
-      h('div', { class: 'seg mini wide' }, this.el.modeAuto, this.el.modeFixed),
-      this.el.dims,
-      h('div', { class: 'row' }, this.el.anchor),
-      h('div', { class: 'btn-grid' },
-        h('button', { title: 'Set the fixed size to exactly fit the voxels', onclick: () => this.fitToContent() }, 'Fit to content'),
-        h('button', { title: 'Delete voxels outside the fixed size', onclick: () => this.cropToBounds() }, 'Crop to size'),
-        h('button', { title: 'Move the model so it sits centred on the grid at the origin', onclick: () => this.recenter() }, 'Center on grid'),
+    D.add({
+      id: 'model', title: 'Model size',
+      body: h('div', null,
+        h('div', { class: 'seg' }, this.el.modeAuto, this.el.modeFixed),
+        this.el.dims,
+        h('div', { class: 'row' }, this.el.anchor),
+        h('div', { class: 'btn-grid three' },
+          h('button', { title: 'Set the fixed size to exactly fit the voxels', onclick: () => this.fitToContent() }, 'Fit'),
+          h('button', { title: 'Delete voxels outside the fixed size', onclick: () => this.cropToBounds() }, 'Crop'),
+          h('button', { title: 'Move the model so it sits centred on the grid at the origin', onclick: () => this.recenter() }, 'Center'),
+        ),
+        this.el.sizeNote,
       ),
-      this.el.sizeNote,
-    ));
+    });
 
-    // history
+    // ---- selection
+    this.el.selInfo = h('div', { class: 'sel-info' });
+    const xray = h('input', { type: 'checkbox', checked: this.settings.xraySelect, onchange: (e: Event) => {
+      this.settings.xraySelect = (e.target as HTMLInputElement).checked;
+      this.saveSettings();
+    } });
+    D.add({
+      id: 'selection', title: 'Selection',
+      body: h('div', null, this.el.selInfo,
+        h('div', { class: 'btn-grid four' },
+          h('button', { title: `Copy (${MOD}+C)`, onclick: () => this.ed.copy() }, 'Copy'),
+          h('button', { title: `Cut (${MOD}+X)`, onclick: () => this.ed.cut() }, 'Cut'),
+          h('button', { title: `Paste (${MOD}+V)`, onclick: () => this.ed.paste() }, 'Paste'),
+          h('button', { title: `Duplicate (${MOD}+D)`, onclick: () => this.ed.duplicate() }, 'Dup'),
+          h('button', { title: 'Move selection (M)', onclick: () => this.ed.moveSelection() }, 'Move'),
+          h('button', { title: 'Delete selection (Del)', onclick: () => this.ed.deleteSelection() }, 'Delete'),
+          h('button', { title: 'Paint selection with the active colour', onclick: () => this.ed.paintSelection() }, 'Paint'),
+          h('button', { title: 'Clear selection (Esc)', onclick: () => this.ed.selectNone() }, 'None'),
+        ),
+        h('label', { class: 'check', title: 'Box select also picks voxels hidden behind others' }, xray, 'Select through model')),
+    });
+
+    // ---- history
     this.el.history = h('div', { class: 'history', role: 'list' });
-    R.append(h('section', { class: 'hist-sec' }, h('h3', null, 'History'), this.el.history));
+    D.add({ id: 'history', title: 'History', grow: true, body: this.el.history });
+    D.place();
+  }
+
+  // ================================================================ projects
+  private async refreshProjects() {
+    if (!this.projectsDir) this.projectsDir = await this.api.projectsDefaultDir();
+    const dir = this.projectsDir;
+    this.el.projDir.textContent = '📁 ' + (dir.split(/[\\/]/).pop() || dir);
+    this.el.projDir.title = `${dir}\nClick to change the folder`;
+    const list = await this.api.projectsList(dir);
+    const L = this.el.projList;
+    L.innerHTML = '';
+    if (!list) { L.append(h('div', { class: 'note' }, 'Folder not found.')); return; }
+    if (!list.length) { L.append(h('div', { class: 'note' }, 'No models here yet. Save one with Ctrl+S and it shows up here.')); return; }
+    for (const f of list) {
+      const cur = f.path === this.doc.filePath;
+      const thumb = f.thumb ? h('img', { src: f.thumb, alt: '' }) : h('div', { class: 'proj-ph' }, icon(ICONS.voxel), f.name.split('.').pop()!.toUpperCase());
+      L.append(h('button', {
+        class: 'proj-card' + (cur ? ' cur' : ''),
+        title: `${f.path}\nModified ${new Date(f.mtime).toLocaleString()}`,
+        onclick: () => { if (!cur) this.openPath(f.path); },
+      }, thumb, h('span', { class: 'proj-name' }, f.name.replace(/\.(vsmith|vox)$/i, ''))));
+    }
+  }
+
+  private async chooseProjectsDir() {
+    const d = await this.api.openDir('Choose projects folder', this.projectsDir || undefined);
+    if (!d) return;
+    this.projectsDir = d;
+    localStorage.setItem('projectsDir', d);
+    this.refreshProjects();
+  }
+
+  /** Small square picture of the model for the projects list. */
+  private thumbnail(): string | null {
+    if (!this.doc.grid.count) return null;
+    const cam = this.vp.cam;
+    const saved = { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist, t: cam.target.clone(), o: cam.orthographic };
+    try {
+      cam.yaw = Math.PI / 4; cam.pitch = 0.55; cam.orthographic = false;
+      this.vp.frameBox(this.doc.grid.bounds());
+      cam.finishAnimation();
+      this.vp.setHelpersVisible(false);
+      this.vp.setSelectionVisible(false);
+      const src = this.vp.canvas;
+      this.vp.renderNow();
+      const size = 160;
+      const c = document.createElement('canvas');
+      c.width = c.height = size;
+      const s = Math.min(src.width, src.height);
+      c.getContext('2d')!.drawImage(src, (src.width - s) / 2, (src.height - s) / 2, s, s, 0, 0, size, size);
+      return c.toDataURL('image/jpeg', 0.85);
+    } finally {
+      cam.yaw = saved.yaw; cam.pitch = saved.pitch; cam.dist = saved.dist; cam.target.copy(saved.t); cam.orthographic = saved.o;
+      cam.markChanged();
+      this.vp.setHelpersVisible(true);
+      this.vp.setSelectionVisible(true);
+      this.vp.renderNow();
+    }
   }
 
   private bindPicker() {
@@ -475,6 +572,8 @@ export class App {
       v('Top', 'top', 'Num 7'), v('Bottom', 'bottom', `${MOD}+Num 7`), v('Isometric', 'iso', 'Num 0'),
       { label: 'Orthographic', shortcut: 'Num 5', checked: () => this.vp.cam.orthographic, action: () => this.toggleOrtho() },
       'sep',
+      { label: 'Invert up/down orbit', checked: () => this.settings.invertY, action: () => { this.settings.invertY = !this.settings.invertY; this.saveSettings(); } },
+      { label: 'Reset panel layout', action: () => this.dock.reset() },
       { label: 'Show grid', shortcut: 'G', checked: () => this.settings.showGrid, action: () => this.toggleGrid() },
       { label: 'Full screen', shortcut: 'F11', action: () => this.api.toggleFullscreen() },
       { label: 'Developer tools', shortcut: `${MOD}+Shift+I`, action: () => this.api.toggleDevTools() },
@@ -574,7 +673,7 @@ export class App {
       if (fmt === 'vox') colors = readVox(f.data).palette.colors.slice(1);
       else colors = await importPalette(f.data, fmt);
       if (!colors.length) throw new Error('No colours found in that file');
-      const choice = await this.api.message({
+      const choice = await ask({
         type: 'question',
         title: 'Import palette',
         message: `Loaded ${colors.length} colours from ${f.name}.`,
@@ -700,7 +799,7 @@ export class App {
     const as = await this.api.autosaveRead();
     if (as) {
       const when = as.meta.time ? new Date(as.meta.time).toLocaleString() : 'earlier';
-      const r = await this.api.message({
+      const r = await ask({
         type: 'question',
         title: 'Recover work?',
         message: 'Voxelsmith closed without saving your last changes.',
@@ -735,7 +834,7 @@ export class App {
     this.ed.cancelFloat();
     this.doc.end();
     if (!this.doc.history.dirty) return true;
-    const r = await this.api.message({
+    const r = await ask({
       type: 'warning',
       title: 'Unsaved changes',
       message: `Save changes to ${this.docName()}?`,
@@ -761,6 +860,7 @@ export class App {
     this.voxSaveConfirmed = false;
     await this.api.autosaveClear();
     this.renderTitle();
+    this.refreshProjects();
     this.vp.frameBox(null);
   }
 
@@ -802,14 +902,16 @@ export class App {
       this.recent = await this.api.recent();
       await this.api.autosaveClear();
       this.renderTitle();
+      this.refreshProjects();
       this.frame();
     } catch (err) {
       this.error(`Could not open ${name}`, err);
     }
   }
 
-  private projectBytes() {
-    return writeProject({ grid: this.doc.grid, palette: this.doc.palette, bounds: this.doc.bounds.state() });
+  private projectBytes(withThumb = false) {
+    const extra = withThumb ? { thumb: this.thumbnail() } : undefined;
+    return writeProject({ grid: this.doc.grid, palette: this.doc.palette, bounds: this.doc.bounds.state(), extra });
   }
 
   async save(): Promise<boolean> {
@@ -819,7 +921,7 @@ export class App {
     const fp = this.doc.filePath;
     if (fp && /\.vox$/i.test(fp)) {
       if (!this.voxSaveConfirmed) {
-        const r = await this.api.message({
+        const r = await ask({
           type: 'question',
           title: 'Save .vox file',
           message: `Save back to ${this.docName()}?`,
@@ -846,14 +948,18 @@ export class App {
   async saveAs(): Promise<boolean> {
     this.ed.cancelFloat();
     const stem = this.docName().replace(/\.[^.]+$/, '');
-    const p = await this.api.saveDialog(`${stem}.vsmith`, [{ name: 'Voxelsmith project', extensions: ['vsmith'] }], 'Save project');
+    const p = await this.api.saveDialog(this.inProjects(`${stem}.vsmith`), [{ name: 'Voxelsmith project', extensions: ['vsmith'] }], 'Save project');
     if (!p) return false;
     return this.writeProjectTo(p);
   }
 
+  private inProjects(name: string) {
+    return this.projectsDir ? `${this.projectsDir}/${name}` : name;
+  }
+
   private async writeProjectTo(p: string) {
     try {
-      await this.api.writeFile(p, await this.projectBytes(), true);
+      await this.api.writeFile(p, await this.projectBytes(true), true);
       this.doc.savePath = p;
       this.doc.filePath = p;
       this.afterSave();
@@ -870,6 +976,7 @@ export class App {
     await this.api.autosaveClear();
     this.recent = await this.api.recent();
     this.renderTitle();
+    this.refreshProjects();
     toast('Saved');
   }
 
@@ -1049,7 +1156,7 @@ export class App {
 
   private error(msg: string, err: unknown) {
     console.error(err);
-    this.api.message({ type: 'error', title: 'Error', message: msg, detail: err instanceof Error ? err.message : String(err), buttons: ['OK'] });
+    ask({ type: 'error', title: 'Error', message: msg, detail: err instanceof Error ? err.message : String(err), buttons: ['OK'] });
   }
 
   // ================================================================ misc actions
@@ -1082,6 +1189,7 @@ export class App {
   private applySettings() {
     if (!this.vp) return;
     this.vp.cam.preset = this.settings.mousePreset;
+    this.vp.cam.invertY = this.settings.invertY;
     this.vp.showGrid = this.settings.showGrid;
     this.vp.rebuildGrid();
     if (this.ed) this.ed.xraySelect = this.settings.xraySelect;
@@ -1093,7 +1201,18 @@ export class App {
 
   // ================================================================ keyboard
   private bindKeys() {
+    const setSpace = (on: boolean) => {
+      this.vp.cam.spaceHeld = on;
+      this.el.canvas.classList.toggle('grab', on);
+    };
+    window.addEventListener('keyup', (e) => { if (e.code === 'Space') setSpace(false); });
+    window.addEventListener('blur', () => setSpace(false));
     window.addEventListener('keydown', (e) => {
+      if (e.code === 'Space' && !(e.target as HTMLElement).closest('input, textarea, select, button, .modal')) {
+        setSpace(true);
+        e.preventDefault();
+        return;
+      }
       const t = e.target as HTMLElement;
       if (t.closest('input, textarea, select, .modal')) return;
       if (document.querySelector('.modal-back')) return;
