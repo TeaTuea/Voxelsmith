@@ -75,21 +75,26 @@ export function luminance(c: number) {
   return 0.2126 * ((c >> 16) & 255) + 0.7152 * ((c >> 8) & 255) + 0.0722 * (c & 255);
 }
 
-/** The built-in palette: 15 grey steps, then 15 hues × 16 shades ramps. */
+/**
+ * The built-in palette, laid out for an 8-wide grid (slot 0 is "empty"):
+ * rows 0-1 are 15 greys, then 15 hues get two rows each, dark to light.
+ * Dark shades lean cooler and light shades warmer, which reads more natural.
+ */
 export function defaultPalette(): number[] {
   const out = [0x000000];
   for (let i = 0; i < 15; i++) {
-    const v = Math.round((i / 14) * 255);
+    const v = Math.round(Math.pow(i / 14, 1.1) * 255);
     out.push((v << 16) | (v << 8) | v);
   }
-  const hues = [0, 15, 30, 45, 60, 85, 115, 150, 175, 195, 215, 240, 265, 290, 320];
+  const hues = [0, 18, 32, 45, 58, 80, 110, 145, 170, 190, 210, 230, 260, 285, 320];
   for (const h of hues) {
     for (let j = 0; j < 16; j++) {
-      // dark+saturated -> light+desaturated
       const t = j / 15;
-      const v = 0.22 + 0.78 * Math.min(1, t * 1.35);
-      const s = t < 0.75 ? 0.85 - t * 0.15 : 0.74 - (t - 0.75) * 2.4;
-      out.push(hsvToRgb(h, Math.max(0.05, s), v));
+      const v = 0.16 + 0.84 * Math.pow(t, 0.75);
+      const s = Math.max(0.12, 0.92 - Math.pow(t, 2.2) * 0.8);
+      let hh = h + (t - 0.5) * -24;
+      hh = ((hh % 360) + 360) % 360;
+      out.push(hsvToRgb(hh, s, Math.min(1, v)));
     }
   }
   return padPalette(out);

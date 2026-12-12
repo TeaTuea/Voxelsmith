@@ -236,3 +236,6 @@ kbd { font-family: ui-monospace, 'DejaVu Sans Mono', monospace; font-size: 11px;
 .proj-ph { font-size: 8px; }
 .proj-name { text-align: left; font-size: 13px; }
 .proj-dir { background: transparent; border: none; color: var(--muted); padding: 0 2px; }
+
+.sw.empty { background: repeating-linear-gradient(45deg, #2a2a2a 0 3px, #222 3px 6px); cursor: default; }
+.sw.empty:hover { outline: none; }

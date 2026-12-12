@@ -203,6 +203,8 @@ export class App {
     const D = this.dock;
     // ---- palette
     this.el.palGrid = h('div', { class: 'pal-grid', role: 'listbox', 'aria-label': 'Palette' });
+    // slot 0 means "empty"; showing it keeps the 8-wide rows aligned
+    this.el.palGrid.append(h('div', { class: 'sw empty', title: 'Empty' }));
     for (let i = 1; i < 256; i++) {
       const sw = h('button', { class: 'sw', 'data-i': i, draggable: true, title: '' });
       sw.addEventListener('click', () => this.ed.setColor(i));
@@ -416,7 +418,7 @@ export class App {
   private renderEditorState() {
     for (const s of this.syncers) s();
     const sw = this.el.palGrid.children;
-    for (let i = 1; i < 256; i++) (sw[i - 1] as HTMLElement).classList.toggle('on', i === this.ed.color);
+    for (let i = 1; i < 256; i++) (sw[i] as HTMLElement).classList.toggle('on', i === this.ed.color);
     const c = this.doc.palette.get(this.ed.color);
     this.el.activeIdx.innerHTML = '';
     this.el.activeIdx.append(`#${this.ed.color}`); this.el.activeIdx.title = toHex(c);
@@ -448,7 +450,7 @@ export class App {
   private renderPalette() {
     const sw = this.el.palGrid.children;
     for (let i = 1; i < 256; i++) {
-      const el = sw[i - 1] as HTMLElement;
+      const el = sw[i] as HTMLElement;
       const c = this.doc.palette.get(i);
       el.style.background = toHex(c);
       el.title = `#${i}  ${toHex(c)}`;
