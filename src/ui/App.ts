@@ -1378,18 +1378,22 @@ export class App {
   private async confirmDiscard(): Promise<boolean> {
     this.ed.cancelFloat();
     this.doc.end();
-    if (!this.doc.dirty) return true;
+    if (!this.needsSave()) return true;
     const r = await ask({
       type: 'warning',
       title: 'Unsaved changes',
       message: `Save changes to ${this.docName()}?`,
-      detail: 'Your changes will be lost if you don\'t save them.',
       buttons: ['Save', 'Don\'t save', 'Cancel'],
       defaultId: 0, cancelId: 2,
     });
     if (r === 2) return false;
     if (r === 0) return await this.save();
     return true;
+  }
+
+  /** An empty, never-saved model has nothing worth keeping. */
+  private needsSave() {
+    return this.doc.dirty && !(!this.doc.filePath && this.doc.grid.count === 0);
   }
 
   private async requestClose() {
@@ -1514,7 +1518,7 @@ export class App {
   private async autosave(force: boolean) {
     const sec = this.settings.autosaveSec;
     if (!sec) return;
-    if (!this.doc.dirty || this.editSerial === this.autosavedSerial) return;
+    if (!this.needsSave() || this.editSerial === this.autosavedSerial) return;
     if (!force && Date.now() - this.lastAutosave < sec * 1000) return;
     if (this.ed.busy || this.doc.editing) return;
     this.lastAutosave = Date.now();
