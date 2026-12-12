@@ -26,7 +26,10 @@ export interface Quad {
 
 const padded = new Uint8Array(P * P * P);
 
-function fillPadded(grid: VoxelGrid, c: Chunk) {
+/** Optional split for see-through colours: `remap` rewrites indices (0 = treat as empty), `only` limits which colours emit faces. */
+export interface MeshFilter { remap?: Uint8Array; only?: Uint8Array }
+
+function fillPadded(grid: VoxelGrid, c: Chunk, remap?: Uint8Array) {
   padded.fill(0);
   const ox = c.cx * CHUNK, oy = c.cy * CHUNK, oz = c.cz * CHUNK;
   const d = c.data;
@@ -43,6 +46,7 @@ function fillPadded(grid: VoxelGrid, c: Chunk) {
         if (x >= 0 && x < CHUNK && y >= 0 && y < CHUNK && z >= 0 && z < CHUNK) continue;
         padded[x + 1 + (y + 1) * P + (z + 1) * P2] = grid.get(ox + x, oy + y, oz + z);
       }
+  if (remap) for (let i = 0; i < padded.length; i++) padded[i] = remap[padded[i]];
 }
 
 const mask = new Int32Array(CHUNK * CHUNK);
@@ -51,8 +55,9 @@ const mask = new Int32Array(CHUNK * CHUNK);
  * Emit greedy quads for one chunk in world coordinates.
  * With `ao` false, faces merge on colour only (fewer triangles, for export).
  */
-export function meshChunk(grid: VoxelGrid, c: Chunk, ao: boolean, emit: (q: Quad) => void) {
-  fillPadded(grid, c);
+export function meshChunk(grid: VoxelGrid, c: Chunk, ao: boolean, emit: (q: Quad) => void, filter?: MeshFilter) {
+  fillPadded(grid, c, filter?.remap);
+  const only = filter?.only;
   const ox = c.cx * CHUNK, oy = c.cy * CHUNK, oz = c.cz * CHUNK;
   const stride = [1, P, P2];
   for (let d = 0; d < 3; d++) {
@@ -69,7 +74,7 @@ export function meshChunk(grid: VoxelGrid, c: Chunk, ao: boolean, emit: (q: Quad
             p[d] = s; p[u] = i; p[v] = j;
             const idx = p[0] + 1 + (p[1] + 1) * P + (p[2] + 1) * P2;
             const a = padded[idx];
-            if (!a || padded[idx + sn]) { mask[n] = 0; continue; }
+            if (!a || padded[idx + sn] || (only && !only[a])) { mask[n] = 0; continue; }
             let m = a;
             if (ao) {
               const q = idx + sn;
@@ -144,7 +149,7 @@ export function buildGridArrays(grid: VoxelGrid, linear: Float32Array, ao: boole
   return { positions: new Float32Array(pos), normals: new Float32Array(nor), colors: new Float32Array(col), indices: new Uint32Array(ind) };
 }
 
-function emitArrays(grid: VoxelGrid, c: Chunk, linear: Float32Array, ao: boolean, pos: number[], nor: number[], col: number[], ind: number[]) {
+function emitArrays(grid: VoxelGrid, c: Chunk, linear: Float32Array, ao: boolean, pos: number[], nor: number[], col: number[], ind: number[], filter?: MeshFilter) {
   meshChunk(grid, c, ao, (q) => {
     const base = pos.length / 3;
     const nx = q.axis === 0 ? q.sign : 0, ny = q.axis === 1 ? q.sign : 0, nz = q.axis === 2 ? q.sign : 0;
@@ -156,13 +161,13 @@ function emitArrays(grid: VoxelGrid, c: Chunk, linear: Float32Array, ao: boolean
     }
     if (q.flip) ind.push(base, base + 1, base + 3, base + 1, base + 2, base + 3);
     else ind.push(base, base + 1, base + 2, base, base + 2, base + 3);
-  });
+  }, filter);
 }
 
 /** Build render arrays for a chunk. `linear` maps palette index -> linear RGB triplet. */
-export function buildChunkArrays(grid: VoxelGrid, c: Chunk, linear: Float32Array): MeshArrays {
+export function buildChunkArrays(grid: VoxelGrid, c: Chunk, linear: Float32Array, filter?: MeshFilter, ao = true): MeshArrays {
   const pos: number[] = [], nor: number[] = [], col: number[] = [], ind: number[] = [];
-  emitArrays(grid, c, linear, true, pos, nor, col, ind);
+  emitArrays(grid, c, linear, ao, pos, nor, col, ind, filter);
   return {
     positions: new Float32Array(pos),
     normals: new Float32Array(nor),

@@ -790,6 +790,7 @@ export class App {
     this.refreshQueued = new Set();
     if (q.has('palette')) { this.vp.updatePalette(); this.doc.grid.markAllDirty(); this.renderPalette(); }
     if (q.has('materials') && !q.has('palette')) this.renderPalette();
+    if ((q.has('materials') || q.has('file') || q.has('palette')) && this.vp.updateGlass()) this.doc.grid.markAllDirty();
     if (q.has('voxels') || q.has('bounds') || q.has('history')) { this.vp.updateBounds(); this.renderSize(); }
     if (q.has('voxels') || q.has('selection')) this.vp.updateSelection();
     if (q.has('history')) { this.renderHistory(); this.renderTitle(); }

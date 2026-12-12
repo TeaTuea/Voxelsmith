@@ -191,7 +191,7 @@ kbd { font-family: ui-monospace, 'DejaVu Sans Mono', monospace; font-size: 11px;
 .modal-foot { display: flex; justify-content: flex-end; gap: 4px; margin-top: 4px; }
 .modal-foot button { min-width: 72px; }
 .field { display: flex; flex-direction: column; gap: 3px; color: var(--muted); }
-.field input, .field select { color: var(--text); }
+.field input, .field select { color: var(--text); height: 26px; line-height: 20px; padding-top: 1px; padding-bottom: 1px; }
 .mesh-opts { display: flex; flex-direction: column; gap: 8px; }
 .ask-msg { margin: 0; font-size: 13px; }
 .shortcuts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 20px; }
