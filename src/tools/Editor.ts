@@ -99,7 +99,7 @@ export class Editor {
       return;
     }
     if (this.op?.kind === 'box' && this.op.phase === 'height') {
-      this.onHint(`Height ${this.op.height} · click to confirm`);
+      this.onHint(`Height ${this.op.height} · move to raise · click to place · Esc: cancel`);
       return;
     }
     if (this.tool === 'select') { this.onHint('Drag: box select · Double-click: connected · Shift: add · Ctrl: remove'); return; }
@@ -107,7 +107,7 @@ export class Editor {
     const verb = { add: 'add', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
       voxel: `Click or drag to ${verb}`,
-      box: `Drag or click two corners · Shift: add height`,
+      box: `Drag the base, then move up and click · Shift: flat`,
       line: `Drag or click two points`,
       face: this.action === 'paint' ? 'Click a face to paint it' : `Click a face · drag for more layers`,
       fill: this.action === 'add' ? 'Click to fill an enclosed area' : `Click to ${verb} connected same-colour voxels`,
@@ -528,11 +528,11 @@ export class Editor {
     }
   }
 
-  /** Rectangle done: commit a 1-thick box, or with Shift go on to pick a height. */
+  /** Rectangle done: now move the mouse to pull it up, click to place (Shift: place it flat now). */
   private finishRect(shift: boolean) {
     const op = this.op;
     if (op?.kind !== 'box') return;
-    if (!shift) { this.commitBox(); return; }
+    if (shift) { this.commitBox(); return; }
     op.phase = 'height';
     op.clickMode = false;
     op.origin = new THREE.Vector3((op.a[0] + op.b[0]) / 2 + 0.5, (op.a[1] + op.b[1]) / 2 + 0.5, (op.a[2] + op.b[2]) / 2 + 0.5);

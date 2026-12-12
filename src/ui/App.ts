@@ -999,14 +999,27 @@ export class App {
     return `#${i} ${toHex(this.doc.palette.get(i))} (${mat.replace(/\b\w/g, (m) => m.toUpperCase())})`;
   }
 
+  /** First time: put the built-in palettes in the palettes folder as editable files. */
+  private async seedPalettes() {
+    const dir = await this.api.palettesDir();
+    if (localStorage.getItem('palettesSeeded')) return dir;
+    for (const p of PALETTE_PRESETS) {
+      const f = this.join(dir, `${p.name}.vox`);
+      if (await this.api.exists(f)) continue;
+      await this.api.writeFile(f, writeVox(new VoxelGrid(), new Palette(p.colors()))).catch(() => {});
+    }
+    localStorage.setItem('palettesSeeded', '1');
+    return dir;
+  }
+
   private async presetMenu(e: MouseEvent) {
     const x = e.clientX, y = e.clientY;
-    const dir = await this.api.palettesDir();
+    const dir = await this.seedPalettes();
     const [files, td] = await Promise.all([this.api.listPalettes(dir), this.api.teardownPalette()]);
     showMenu([
-      ...PALETTE_PRESETS.map((p) => ({ label: p.name, action: () => this.doc.replacePalette(p.colors(), `Palette: ${p.name}`, undefined, defaultMaterials(), []) })),
-      ...(td ? [{ label: 'Teardown', action: () => this.loadPaletteFile(td, 'Teardown.vox') }] : []),
-      ...(files.length ? ['sep' as const, ...files.map((f) => ({ label: f.replace(/\.[^.]+$/, ''), action: () => this.loadPaletteFile(`${dir}/${f}`, f) }))] : []),
+      ...files.map((f) => ({ label: f.replace(/\.[^.]+$/, ''), action: () => this.loadPaletteFile(this.join(dir, f), f) })),
+      ...(td ? ['sep' as const, { label: 'Teardown', action: () => this.loadPaletteFile(td, 'Teardown.vox') }] : []),
+      ...(!files.length ? [{ label: 'Default', action: () => this.doc.replacePalette(defaultPalette(), 'Palette: Default', undefined, defaultMaterials(), []) }] : []),
       'sep',
       { label: 'Palettes folder…', action: async () => { await this.api.mkdir(dir).catch(() => {}); this.api.openFolder(dir); } },
     ], x, y);
@@ -1382,6 +1395,7 @@ export class App {
 
   // ================================================================ files
   private async startup() {
+    this.seedPalettes().catch(() => {});
     this.recent = await this.api.recent();
     const as = await this.api.autosaveRead();
     if (as) {
