@@ -20,6 +20,7 @@ const api = {
   addRecent: (p: string) => ipcRenderer.invoke('recent:add', p),
   projectsDefaultDir: (): Promise<string> => ipcRenderer.invoke('projects:default-dir'),
   projectsList: (dir: string): Promise<{ dirs: { path: string; name: string }[]; files: { path: string; name: string; mtime: number; thumb: string | null }[] } | null> => ipcRenderer.invoke('projects:list', dir),
+  teardownPalette: (): Promise<string | null> => ipcRenderer.invoke('palettes:teardown'),
   listPalettes: (dir: string): Promise<string[]> => ipcRenderer.invoke('palettes:list', dir),
   mkdir: (p: string): Promise<void> => ipcRenderer.invoke('fs:mkdir', p),
   rename: (from: string, to: string): Promise<void> => ipcRenderer.invoke('fs:rename', from, to),

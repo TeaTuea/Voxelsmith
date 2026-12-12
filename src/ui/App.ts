@@ -953,9 +953,10 @@ export class App {
   private async presetMenu(e: MouseEvent) {
     const x = e.clientX, y = e.clientY;
     const dir = `${await this.api.projectsDefaultDir()}/palettes`;
-    const files = await this.api.listPalettes(dir);
+    const [files, td] = await Promise.all([this.api.listPalettes(dir), this.api.teardownPalette()]);
     showMenu([
       ...PALETTE_PRESETS.map((p) => ({ label: p.name, action: () => this.doc.replacePalette(p.colors(), `Palette: ${p.name}`) })),
+      ...(td ? [{ label: 'Teardown', action: () => this.loadPaletteFile(td, 'Teardown.vox') }] : []),
       ...(files.length ? ['sep' as const, ...files.map((f) => ({ label: f.replace(/\.[^.]+$/, ''), action: () => this.loadPaletteFile(`${dir}/${f}`, f) }))] : []),
       'sep',
       { label: 'Palettes folder…', action: async () => { await this.api.mkdir(dir).catch(() => {}); this.api.openFolder(dir); } },

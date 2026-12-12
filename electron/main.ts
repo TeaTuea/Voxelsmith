@@ -234,6 +234,29 @@ ipcMain.handle('palettes:list', async (_e, dir: string) => {
   try { return (await fs.readdir(dir)).filter((n) => /\.(png|gpl|hex|ase|json|txt|vox)$/i.test(n)).sort(); } catch { return []; }
 });
 
+/** Teardown ships its palette with the game; find it in the user's Steam libraries. */
+ipcMain.handle('palettes:teardown', async () => {
+  const home = app.getPath('home');
+  const roots = process.platform === 'win32'
+    ? ['C:\\Program Files (x86)\\Steam', 'C:\\Program Files\\Steam']
+    : [path.join(home, '.local/share/Steam'), path.join(home, '.steam/steam'), path.join(home, '.var/app/com.valvesoftware.Steam/.local/share/Steam')];
+  const libs = new Set<string>(roots);
+  for (const r of roots) {
+    try {
+      const vdf = await fs.readFile(path.join(r, 'steamapps', 'libraryfolders.vdf'), 'utf8');
+      for (const m of vdf.matchAll(/"path"\s+"([^"]+)"/g)) libs.add(m[1].replace(/\\\\/g, '\\'));
+    } catch { /* no steam here */ }
+  }
+  for (const lib of libs) {
+    const game = path.join(lib, 'steamapps', 'common', 'Teardown');
+    for (const rel of [['mods', 'editorshowcase', 'main', 'teardown_palette.vox'], ['data', 'built-in', 'palette.vox']]) {
+      const p = path.join(game, ...rel);
+      try { await fs.access(p); return p; } catch { /* next */ }
+    }
+  }
+  return null;
+});
+
 // project-panel file operations
 ipcMain.handle('fs:mkdir', async (_e, p: string) => { await fs.mkdir(p, { recursive: false }); });
 ipcMain.handle('fs:rename', async (_e, from: string, to: string) => {
