@@ -292,3 +292,11 @@ body.render-mode .nav-btn, body.render-mode .vbar.top { }
 .proj-card.drop, .icon-btn.drop { outline: 1px solid var(--on); background: var(--btn); }
 .dp-head .icon-btn { padding: 1px 3px; }
 .prompt-input { width: 280px; height: 26px; margin-bottom: 4px; }
+
+/* Magica-like joined mode block */
+.modes { gap: 0; border-radius: var(--r); overflow: hidden; border: 1px solid var(--line); }
+.modes button { border-radius: 0; border: none; border-top: 1px solid #2a2a2a; background: #4a4a4a; font-weight: 600; }
+.modes button:first-child { border-top: none; }
+.modes button:hover { background: #555; }
+.modes button.on { background: #6d6d6d; color: #fff; }
+.proj-dir:hover { color: var(--text); }

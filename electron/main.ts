@@ -230,6 +230,11 @@ ipcMain.handle('projects:list', async (_e, dir: string) => {
   return { dirs, files: out };
 });
 
+ipcMain.handle('palettes:dir', async () => {
+  const d = path.join(userData(), 'palettes');
+  await fs.mkdir(d, { recursive: true });
+  return d;
+});
 ipcMain.handle('palettes:list', async (_e, dir: string) => {
   try { return (await fs.readdir(dir)).filter((n) => /\.(png|gpl|hex|ase|json|txt|vox)$/i.test(n)).sort(); } catch { return []; }
 });

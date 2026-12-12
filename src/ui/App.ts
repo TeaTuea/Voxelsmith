@@ -290,7 +290,7 @@ export class App {
     this.el.projList = h('div', { class: 'proj-list' });
     this.el.projList.addEventListener('contextmenu', (e) => { if (e.target === this.el.projList) { e.preventDefault(); this.projMenu(e, null); } });
     this.el.projUp = h('button', { class: 'icon-btn', title: 'Up', onclick: () => this.projGo(this.parentDir(this.projCwd)) }, icon(ICONS.up));
-    this.el.projDir = h('button', { class: 'proj-dir', title: 'Choose folder', onclick: () => this.chooseProjectsDir() });
+    this.el.projDir = h('button', { class: 'proj-dir', onclick: () => this.projGo(this.parentDir(this.projCwd)) });
     D.add({
       id: 'projects', title: 'Projects', grow: true,
       actions: [
@@ -404,7 +404,7 @@ export class App {
   /** Push pending model/palette changes to the path tracer. */
   private syncTracer() {
     const pt = this.pt;
-    if (!pt || this.mode !== 'render' && !pt.active) { return; }
+    if (!pt) return;
     if (this.ptVoxDirty) { pt.setVoxels(this.doc.grid); this.ptVoxDirty = false; if (pt.error) toast(pt.error); }
     if (this.ptPalDirty) { pt.setPalette(this.doc.palette, this.doc.materials); this.ptPalDirty = false; }
     pt.camera = this.vp.cam.camera;
@@ -952,7 +952,7 @@ export class App {
 
   private async presetMenu(e: MouseEvent) {
     const x = e.clientX, y = e.clientY;
-    const dir = `${await this.api.projectsDefaultDir()}/palettes`;
+    const dir = await this.api.palettesDir();
     const [files, td] = await Promise.all([this.api.listPalettes(dir), this.api.teardownPalette()]);
     showMenu([
       ...PALETTE_PRESETS.map((p) => ({ label: p.name, action: () => this.doc.replacePalette(p.colors(), `Palette: ${p.name}`) })),
