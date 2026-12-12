@@ -4,7 +4,7 @@ import type { Vec3 } from '../core/VoxelGrid';
 import type { GhostVoxel, Hit, Viewport } from '../render/Viewport';
 
 export type Action = 'add' | 'erase' | 'paint';
-export type Brush = 'voxel' | 'box' | 'line' | 'face' | 'fill';
+export type Brush = 'voxel' | 'box' | 'line' | 'face' | 'fill' | 'circle' | 'sphere';
 export type Tool = 'brush' | 'select' | 'pick';
 
 export interface ClipVoxel { x: number; y: number; z: number; c: number; rgb: number }
@@ -26,6 +26,7 @@ interface Floating {
 type Op =
   | { kind: 'stroke'; axis: number; layer: number; visited: Set<string>; last: Vec3 | null; downX: number; downY: number; t0: number; dragging: boolean }
   | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3; clickMode?: boolean; downX: number; downY: number; select?: 'replace' | 'add' | 'sub' }
+  | { kind: 'round'; sphere: boolean; phase: 'radius' | 'height'; c: Vec3; r: number; axis: number; dir: number; height: number; origin: THREE.Vector3; downX: number; downY: number }
   | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number; clickMode?: boolean; downX: number; downY: number }
   | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
   | { kind: 'select'; x0: number; y0: number; x1: number; y1: number; mode: 'replace' | 'add' | 'sub' }
@@ -39,6 +40,8 @@ const MAX_FLOOD = 2_000_000;
 export class Editor {
   action: Action = 'add';
   brush: Brush = 'voxel';
+  /** circle/sphere brushes make shells instead of solids */
+  hollow = false;
   tool: Tool = 'brush';
   color = 24;
   mirror: [boolean, boolean, boolean] = [false, false, false];
@@ -69,6 +72,7 @@ export class Editor {
 
   // ------------------------------------------------------------ state
   setAction(a: Action) { this.action = a; this.tool = 'brush'; this.changed(); }
+  toggleHollow() { this.hollow = !this.hollow; if (this.op?.kind === 'round') this.previewOp(); this.changed(); }
   setBrush(b: Brush) { this.brush = b; this.tool = 'brush'; this.changed(); }
   setTool(t: Tool) { this.tool = t; this.changed(); }
   setColor(i: number) { this.color = Math.max(1, Math.min(255, i)); this.changed(); }
@@ -98,6 +102,11 @@ export class Editor {
         : 'Drag: move · Arrows/PgUp/PgDn: nudge · R: rotate · Enter: place · Esc: cancel');
       return;
     }
+    if (this.op?.kind === 'round') {
+      const o = this.op;
+      this.onHint(o.phase === 'height' ? `Radius ${o.r} · height ${o.height} · move to raise · click to place · Esc: cancel` : `Radius ${o.r}`);
+      return;
+    }
     if (this.op?.kind === 'box' && this.op.phase === 'height') {
       this.onHint(`Height ${this.op.height} · move to raise · click to place · Esc: cancel`);
       return;
@@ -110,6 +119,8 @@ export class Editor {
       box: `Drag the base, then move up and click · Shift: flat`,
       line: `Drag or click two points`,
       face: this.action === 'paint' ? 'Click a face to paint it' : `Click a face · drag for more layers`,
+      circle: `Drag out the radius, then move up and click · Shift: flat · H: hollow`,
+      sphere: `Drag out the radius from the centre · H: hollow`,
       fill: this.action === 'add' ? 'Click to fill an enclosed area' : `Click to ${verb} connected same-colour voxels`,
     };
     this.onHint(hints[this.brush]);
@@ -289,6 +300,7 @@ export class Editor {
 
     // box height phase: click confirms
     if (this.op?.kind === 'box' && this.op.phase === 'height') { this.commitBox(); return; }
+    if (this.op?.kind === 'round' && this.op.phase === 'height') { this.commitRound(); return; }
     // click-click mode: second click finishes the shape
     if (this.op?.kind === 'box' && this.op.clickMode) { this.finishRect(e.shiftKey); return; }
     if (this.op?.kind === 'line' && this.op.clickMode) { this.commitLine(); return; }
@@ -340,6 +352,17 @@ export class Editor {
         };
         this.previewOp();
         break;
+      case 'circle': case 'sphere': {
+        const sphere = this.brush === 'sphere';
+        // a sphere sits on the surface: its centre is pushed out by the radius as it grows
+        this.op = {
+          kind: 'round', sphere, phase: 'radius', c: t, r: 0, axis,
+          dir: this.action === 'add' ? h.normal[axis] : -h.normal[axis], height: 1,
+          origin: new THREE.Vector3(t[0] + 0.5, t[1] + 0.5, t[2] + 0.5), downX: e.clientX, downY: e.clientY,
+        };
+        this.previewOp();
+        break;
+      }
       case 'line':
         this.op = { kind: 'line', a: t, b: t, axis, layer: t[axis], downX: e.clientX, downY: e.clientY };
         this.previewOp();
@@ -418,6 +441,18 @@ export class Editor {
         this.previewOp();
         break;
       }
+      case 'round': {
+        if (op.phase === 'radius') {
+          const c = this.cellOnLayer(e, op.axis, op.c[op.axis]);
+          if (c) op.r = Math.round(Math.hypot(c[0] - op.c[0], c[1] - op.c[1], c[2] - op.c[2]));
+        } else {
+          const t = this.vp.rayAxisParam(e.clientX, e.clientY, op.origin, op.axis);
+          op.height = Math.max(1, Math.round(t * op.dir) + 1);
+        }
+        this.updateHint();
+        this.previewOp();
+        break;
+      }
       case 'line': {
         const c = this.cellOnLayer(e, op.axis, op.layer);
         if (c) op.b = c;
@@ -467,6 +502,12 @@ export class Editor {
             op.clickMode = true;
             this.onHint('Click the other corner');
           } else this.finishRect(e.shiftKey);
+        }
+        break;
+      case 'round':
+        if (op.phase === 'radius') {
+          if (op.sphere || e.shiftKey) this.commitRound();
+          else { op.phase = 'height'; this.updateHint(); }
         }
         break;
       case 'line':
@@ -532,6 +573,9 @@ export class Editor {
         }
       }
       this.vp.setGhost(ghosts, 0.35);
+    } else if (op.kind === 'round') {
+      const cells = this.roundCells(op);
+      this.vp.setGhost(this.ghostOf(cells.slice(0, 200_000), col), this.action === 'erase' ? 0.6 : 0.45);
     } else if (op.kind === 'line') {
       this.vp.setGhost(this.ghostOf(Editor.line(op.a, op.b), col));
     } else if (op.kind === 'face') {
@@ -555,6 +599,53 @@ export class Editor {
     op.phase = 'height';
     op.clickMode = false;
     op.origin = new THREE.Vector3((op.a[0] + op.b[0]) / 2 + 0.5, (op.a[1] + op.b[1]) / 2 + 0.5, (op.a[2] + op.b[2]) / 2 + 0.5);
+    this.updateHint();
+  }
+
+  /** Cells of a disc/cylinder (on the clicked layer, extruded along the face normal) or a sphere. */
+  private roundCells(op: Extract<Op, { kind: 'round' }>): Vec3[] {
+    const r = op.r, R2 = (r + 0.5) * (r + 0.5), out: Vec3[] = [];
+    const n = [0, 0, 0];
+    n[op.axis] = op.dir;
+    if (op.sphere) {
+      // centre lifted off the surface so the ball rests on it
+      const c = [op.c[0] + n[0] * r, op.c[1] + n[1] * r, op.c[2] + n[2] * r];
+      const inside = (x: number, y: number, z: number) => x * x + y * y + z * z <= R2;
+      for (let x = -r; x <= r; x++) for (let y = -r; y <= r; y++) for (let z = -r; z <= r; z++) {
+        if (!inside(x, y, z)) continue;
+        if (this.hollow && inside(x + 1, y, z) && inside(x - 1, y, z) && inside(x, y + 1, z) && inside(x, y - 1, z) && inside(x, y, z + 1) && inside(x, y, z - 1)) continue;
+        out.push([c[0] + x, c[1] + y, c[2] + z]);
+      }
+      return out;
+    }
+    const u = (op.axis + 1) % 3, v = (op.axis + 2) % 3;
+    const inside = (a: number, b: number) => a * a + b * b <= R2;
+    const disc: [number, number][] = [];
+    for (let a = -r; a <= r; a++) for (let b = -r; b <= r; b++) {
+      if (!inside(a, b)) continue;
+      if (this.hollow && r > 0 && inside(a + 1, b) && inside(a - 1, b) && inside(a, b + 1) && inside(a, b - 1)) continue;
+      disc.push([a, b]);
+    }
+    // attach grows outward from the surface; erase/paint go into it
+    for (let k = 0; k < op.height; k++) for (const [a, b] of disc) {
+      const p: Vec3 = [op.c[0] + n[0] * k, op.c[1] + n[1] * k, op.c[2] + n[2] * k];
+      p[u] += a; p[v] += b;
+      out.push(p);
+    }
+    return out;
+  }
+
+  private commitRound() {
+    const op = this.op;
+    if (op?.kind !== 'round') return;
+    const cells = this.roundCells(op);
+    if (cells.length > 20_000_000) { this.onToast('Shape too big'); this.cancelOp(); return; }
+    const what = op.sphere ? 'sphere' : op.height > 1 ? 'cylinder' : 'circle';
+    this.doc.begin(`${{ add: 'Add', erase: 'Erase', paint: 'Paint' }[this.action]} ${this.hollow ? 'hollow ' : ''}${what}`);
+    for (const p of cells) this.apply(p);
+    this.doc.end();
+    this.op = null;
+    this.vp.setGhost([]);
     this.updateHint();
   }
 
@@ -965,6 +1056,7 @@ export class Editor {
   enter() {
     if (this.floating) this.commitFloat();
     else if (this.op?.kind === 'box' && this.op.phase === 'height') this.commitBox();
+    else if (this.op?.kind === 'round' && this.op.phase === 'height') this.commitRound();
   }
 
   get busy() {

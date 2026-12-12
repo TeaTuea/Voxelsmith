@@ -252,9 +252,11 @@ export class App {
 
     // ---- tools (narrow column)
     const brush = this.tiles<Brush>(
-      [['voxel', 'Voxel', ICONS.voxel, this.keymap.label('brushVoxel')], ['box', 'Box', ICONS.box, this.keymap.label('brushBox')], ['line', 'Line', ICONS.line, this.keymap.label('brushLine')], ['face', 'Face', ICONS.face, this.keymap.label('brushFace')], ['fill', 'Fill', ICONS.fill, this.keymap.label('brushFill')]],
+      [['voxel', 'Voxel', ICONS.voxel, this.keymap.label('brushVoxel')], ['box', 'Box', ICONS.box, this.keymap.label('brushBox')], ['line', 'Line', ICONS.line, this.keymap.label('brushLine')], ['face', 'Face', ICONS.face, this.keymap.label('brushFace')], ['fill', 'Fill', ICONS.fill, this.keymap.label('brushFill')], ['circle', 'Circle / cylinder', ICONS.circle, this.keymap.label('brushCircle')], ['sphere', 'Sphere', ICONS.sphere, this.keymap.label('brushSphere')]],
       () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'icons',
     );
+    const hollowBtn = h('button', { 'data-v': 'hollow', title: `Hollow circles, cylinders and spheres  (${this.keymap.label('hollow')})`, onclick: () => this.ed.toggleHollow() }, icon(ICONS.hollow), h('span', null, 'Hollow'));
+    brush.el.append(hollowBtn);
     const modeBtns = (['add', 'erase', 'paint'] as Action[]).map((a) =>
       h('button', { 'data-v': a, title: `${{ add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]}  (${this.keymap.label({ add: 'attach', erase: 'erase', paint: 'paint' }[a])})`, onclick: () => this.ed.setAction(a) },
         { add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]));
@@ -286,6 +288,8 @@ export class App {
     this.syncers.push(brush.sync, other.sync, () => {
       const on = this.ed.tool === 'brush' ? this.ed.action : null;
       modeBtns.forEach((b) => b.classList.toggle('on', b.dataset.v === on));
+      hollowBtn.classList.toggle('on', this.ed.hollow);
+      hollowBtn.style.display = this.ed.tool === 'brush' && (this.ed.brush === 'circle' || this.ed.brush === 'sphere') ? '' : 'none';
       mirrorBtns.forEach((b, i) => b.classList.toggle('on', this.ed.mirror[i]));
     });
 
@@ -1911,6 +1915,7 @@ export class App {
       attach: () => ed.setAction('add'), erase: () => ed.setAction('erase'), paint: () => ed.setAction('paint'), select: () => ed.setTool('select'),
       brushVoxel: () => ed.setBrush('voxel'), brushFace: () => ed.setBrush('face'), brushBox: () => ed.setBrush('box'),
       brushLine: () => ed.setBrush('line'), brushFill: () => ed.setBrush('fill'),
+      brushCircle: () => ed.setBrush('circle'), brushSphere: () => ed.setBrush('sphere'), hollow: () => ed.toggleHollow(),
       mirrorX: () => ed.toggleMirror(0), mirrorY: () => ed.toggleMirror(1), mirrorZ: () => ed.toggleMirror(2),
       colorPrev: () => ed.setColor(ed.color - 1), colorNext: () => ed.setColor(ed.color + 1),
       frame: () => this.frame(), zoomIn: () => cam.zoomBy(0.85), zoomOut: () => cam.zoomBy(1 / 0.85),
