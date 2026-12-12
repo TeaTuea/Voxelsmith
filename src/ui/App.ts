@@ -17,6 +17,7 @@ import { ask, promptText, closeMenus, h, icon, modal, showMenu, toast, type Menu
 import { ICONS } from './icons';
 import { Dock } from './Dock';
 import { NavGizmo } from './NavGizmo';
+import { Keymap, KEY_ACTIONS, comboOf, prettyCombo, type KeyOverrides } from './Keymap';
 
 declare global {
   interface Window { api: Api }
@@ -29,8 +30,9 @@ interface Settings {
   xraySelect: boolean;
   invertY: boolean;
   uiScale: number;
+  keys: KeyOverrides;
 }
-const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
+const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, keys: {}, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
 
 const MODEL_FILTERS = [
   { name: 'Voxel models', extensions: ['vox', 'vsmith'] },
@@ -47,6 +49,7 @@ export class App {
   ed: Editor;
   api = window.api;
   settings: Settings;
+  keymap!: Keymap;
   picker = new ColorPicker();
   recent: string[] = [];
   private refreshQueued = new Set<string>();
@@ -65,6 +68,7 @@ export class App {
 
   constructor(root: HTMLElement) {
     this.settings = { ...DEFAULT_SETTINGS, ...JSON.parse(localStorage.getItem('settings') || '{}') };
+    this.keymap = new Keymap(this.settings.keys);
     if (!localStorage.getItem('selMigrated')) { this.settings.xraySelect = true; localStorage.setItem('selMigrated', '1'); }
     this.buildLayout(root);
     this.vp = new Viewport(this.el.canvas as HTMLCanvasElement, this.doc);
@@ -116,7 +120,7 @@ export class App {
         e.preventDefault();
         if (menuBtn.classList.contains('open')) { closeMenus(); return; }
         const r = menuBtn.getBoundingClientRect();
-        showMenu(menus.map(([label, items]) => ({ label, submenu: items })), r.right - 200, r.bottom + 2, menuBtn);
+        showMenu([...menus.map(([label, items]): MenuEntry => ({ label, submenu: items })), 'sep', { label: 'Settings…', shortcut: this.keymap.label('settings'), action: () => this.settingsDialog() }], r.right - 200, r.bottom + 2, menuBtn);
       },
     }, icon(ICONS.menu));
     this.el.title = h('div', { class: 'doc-title' });
@@ -248,14 +252,14 @@ export class App {
 
     // ---- tools (narrow column)
     const brush = this.tiles<Brush>(
-      [['voxel', 'Voxel', ICONS.voxel, 'V'], ['box', 'Box', ICONS.box, 'B'], ['line', 'Line', ICONS.line, 'L'], ['face', 'Face', ICONS.face, 'F'], ['fill', 'Fill', ICONS.fill, 'K']],
+      [['voxel', 'Voxel', ICONS.voxel, this.keymap.label('brushVoxel')], ['box', 'Box', ICONS.box, this.keymap.label('brushBox')], ['line', 'Line', ICONS.line, this.keymap.label('brushLine')], ['face', 'Face', ICONS.face, this.keymap.label('brushFace')], ['fill', 'Fill', ICONS.fill, this.keymap.label('brushFill')]],
       () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'icons',
     );
     const modeBtns = (['add', 'erase', 'paint'] as Action[]).map((a) =>
-      h('button', { 'data-v': a, title: `${{ add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]}  (${{ add: 'T', erase: 'R', paint: 'G' }[a]})`, onclick: () => this.ed.setAction(a) },
+      h('button', { 'data-v': a, title: `${{ add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]}  (${this.keymap.label({ add: 'attach', erase: 'erase', paint: 'paint' }[a])})`, onclick: () => this.ed.setAction(a) },
         { add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]));
     const other = this.tiles<'select' | 'pick'>(
-      [['select', 'Select', ICONS.select, 'M'], ['pick', 'Pick colour', ICONS.pick, 'Alt+click']],
+      [['select', 'Select', ICONS.select, this.keymap.label('select')], ['pick', 'Pick colour', ICONS.pick, 'Alt+click']],
       () => (this.ed.tool === 'brush' ? null : this.ed.tool), (v) => this.ed.setTool(v), 'icons',
     );
     const ib2 = (ico: string, title: string, fn: () => void) => h('button', { title, onclick: fn }, icon(ico));
@@ -905,21 +909,21 @@ export class App {
   // ================================================================ menus
   private fileMenu(): MenuEntry[] {
     return [
-      { label: 'New', shortcut: `${MOD}+P`, action: () => this.newDoc() },
-      { label: 'Open…', shortcut: `${MOD}+O`, action: () => this.open() },
+      { label: 'New', shortcut: this.keymap.label('new'), action: () => this.newDoc() },
+      { label: 'Open…', shortcut: this.keymap.label('open'), action: () => this.open() },
       { label: 'Open recent', submenu: () => this.recent.map((p) => ({ label: p, action: () => this.openPath(p) })) },
       'sep',
-      { label: 'Save', shortcut: `${MOD}+S`, action: () => this.save() },
-      { label: 'Save as…', shortcut: `${MOD}+Shift+S`, action: () => this.saveAs() },
+      { label: 'Save', shortcut: this.keymap.label('save'), action: () => this.save() },
+      { label: 'Save as…', shortcut: this.keymap.label('saveAs'), action: () => this.saveAs() },
       'sep',
-      { label: 'Export…', shortcut: `${MOD}+E`, action: () => this.exportDialog() },
+      { label: 'Export…', shortcut: this.keymap.label('export'), action: () => this.exportDialog() },
       { label: 'Quick export .vox…', action: () => this.exportVox() },
       'sep',
       { label: 'Import palette…', action: () => this.importPaletteDialog() },
       { label: 'Export palette…', action: () => this.exportPaletteDialog() },
       'sep',
-      { label: 'Settings…', shortcut: `${MOD}+,`, action: () => this.settingsDialog() },
-      { label: 'Quit', shortcut: `${MOD}+Q`, action: () => this.requestClose() },
+      { label: 'Settings…', shortcut: this.keymap.label('settings'), action: () => this.settingsDialog() },
+      { label: 'Quit', shortcut: this.keymap.label('quit'), action: () => this.requestClose() },
     ];
   }
 
@@ -927,13 +931,13 @@ export class App {
     const H = this.doc.history;
     const hasSel = () => this.doc.selection.size > 0;
     return [
-      { label: H.canUndo ? `Undo ${H.stack[H.index - 1].label}` : 'Undo', shortcut: `${MOD}+Z`, enabled: () => H.canUndo, action: () => this.undo() },
-      { label: H.canRedo ? `Redo ${H.stack[H.index].label}` : 'Redo', shortcut: `${MOD}+Shift+Z`, enabled: () => H.canRedo, action: () => this.redo() },
+      { label: H.canUndo ? `Undo ${H.stack[H.index - 1].label}` : 'Undo', shortcut: this.keymap.label('undo'), enabled: () => H.canUndo, action: () => this.undo() },
+      { label: H.canRedo ? `Redo ${H.stack[H.index].label}` : 'Redo', shortcut: this.keymap.label('redo'), enabled: () => H.canRedo, action: () => this.redo() },
       'sep',
-      { label: 'Cut', shortcut: `${MOD}+X`, enabled: hasSel, action: () => this.ed.cut() },
-      { label: 'Copy', shortcut: `${MOD}+C`, enabled: hasSel, action: () => this.ed.copy() },
-      { label: 'Paste', shortcut: `${MOD}+V`, enabled: () => !!this.ed.clipboard, action: () => this.ed.paste() },
-      { label: 'Paste in place', shortcut: `${MOD}+Shift+V`, enabled: () => !!this.ed.clipboard, action: () => this.ed.paste(true) },
+      { label: 'Cut', shortcut: this.keymap.label('cut'), enabled: hasSel, action: () => this.ed.cut() },
+      { label: 'Copy', shortcut: this.keymap.label('copy'), enabled: hasSel, action: () => this.ed.copy() },
+      { label: 'Paste', shortcut: this.keymap.label('paste'), enabled: () => !!this.ed.clipboard, action: () => this.ed.paste() },
+      { label: 'Paste in place', shortcut: this.keymap.label('pasteInPlace'), enabled: () => !!this.ed.clipboard, action: () => this.ed.paste(true) },
       { label: 'Duplicate', enabled: hasSel, action: () => this.ed.duplicate() },
       { label: 'Move selection', enabled: hasSel, action: () => this.ed.moveSelection() },
       { label: 'Delete selection', shortcut: 'Del', enabled: hasSel, action: () => this.ed.deleteSelection() },
@@ -945,35 +949,35 @@ export class App {
 
   private selectMenu(): MenuEntry[] {
     return [
-      { label: 'Select all', shortcut: `${MOD}+A`, action: () => this.ed.selectAll() },
-      { label: 'Deselect', shortcut: `${MOD}+D`, action: () => this.ed.selectNone() },
-      { label: 'Invert selection', shortcut: `${MOD}+I`, action: () => this.ed.invertSelection() },
+      { label: 'Select all', shortcut: this.keymap.label('selectAll'), action: () => this.ed.selectAll() },
+      { label: 'Deselect', shortcut: this.keymap.label('selectNone'), action: () => this.ed.selectNone() },
+      { label: 'Invert selection', shortcut: this.keymap.label('selectInvert'), action: () => this.ed.invertSelection() },
       { label: 'Select active colour', action: () => this.ed.selectColor(this.ed.color) },
       { label: 'Box select through model', checked: () => this.settings.xraySelect, action: () => { this.settings.xraySelect = !this.settings.xraySelect; this.saveSettings(); } },
       'sep',
-      { label: 'Select tool', shortcut: 'M', action: () => this.ed.setTool('select') },
+      { label: 'Select tool', shortcut: this.keymap.label('select'), action: () => this.ed.setTool('select') },
     ];
   }
 
   private viewMenu(): MenuEntry[] {
     const v = (label: string, name: Parameters<Viewport['cam']['view']>[0], key: string): MenuEntry => ({ label, shortcut: key, action: () => this.vp.cam.view(name) });
     return [
-      { label: 'Frame model', shortcut: '5', action: () => this.frame() },
+      { label: 'Frame model', shortcut: this.keymap.label('frame'), action: () => this.frame() },
       v('Front', 'front', 'Num 1'), v('Back', 'back', `${MOD}+Num 1`), v('Right', 'right', 'Num 3'), v('Left', 'left', `${MOD}+Num 3`),
       v('Top', 'top', 'Num 7'), v('Bottom', 'bottom', `${MOD}+Num 7`), v('Isometric', 'iso', 'Num 0'),
-      { label: 'Orthographic', shortcut: 'Num 5', checked: () => this.vp.cam.orthographic, action: () => this.toggleOrtho() },
+      { label: 'Orthographic', shortcut: this.keymap.label('ortho'), checked: () => this.vp.cam.orthographic, action: () => this.toggleOrtho() },
       { label: 'UI size', submenu: () => [1, 1.15, 1.3, 1.5, 1.75].map((z) => ({ label: `${Math.round(z * 100)}%`, checked: () => this.settings.uiScale === z, action: () => { this.settings.uiScale = z; this.saveSettings(); } })) },
       'sep',
       { label: 'Invert up/down orbit', checked: () => this.settings.invertY, action: () => { this.settings.invertY = !this.settings.invertY; this.saveSettings(); } },
       { label: 'Reset panel layout', action: () => this.dock.reset() },
-      { label: 'Show grid', shortcut: `${MOD}+G`, checked: () => this.settings.showGrid, action: () => this.toggleGrid() },
-      { label: 'Full screen', shortcut: 'F11', action: () => this.api.toggleFullscreen() },
+      { label: 'Show grid', shortcut: this.keymap.label('grid'), checked: () => this.settings.showGrid, action: () => this.toggleGrid() },
+      { label: 'Full screen', shortcut: this.keymap.label('fullscreen'), action: () => this.api.toggleFullscreen() },
     ];
   }
 
   private helpMenu(): MenuEntry[] {
     return [
-      { label: 'Keyboard & mouse shortcuts', shortcut: '?', action: () => this.shortcutsDialog() },
+      { label: 'Keyboard & mouse shortcuts', shortcut: this.keymap.label('shortcuts'), action: () => this.shortcutsDialog() },
       { label: 'About Voxelsmith', action: () => this.about() },
     ];
   }
@@ -1693,53 +1697,87 @@ export class App {
         h('option', { value: 'blender' }, 'Blender — middle-drag orbit, Shift+middle pan'),
       );
       preset.value = this.settings.mousePreset;
+      preset.onchange = () => { this.settings.mousePreset = preset.value as MousePreset; this.saveSettings(); };
       const auto = h('select', null,
         h('option', { value: '0' }, 'Off'), h('option', { value: '30' }, 'Every 30 seconds'), h('option', { value: '60' }, 'Every minute'),
         h('option', { value: '120' }, 'Every 2 minutes'), h('option', { value: '300' }, 'Every 5 minutes'),
       );
       auto.value = String(this.settings.autosaveSec);
-      return h('div', { class: 'modal-body' },
+      auto.onchange = () => { this.settings.autosaveSec = +auto.value; this.saveSettings(); };
+
+      const km = this.keymap;
+      const note = h('div', { class: 'kb-note' });
+      const list = h('div', { class: 'kb-list' });
+      const persist = () => { this.settings.keys = km.overrides; this.saveSettings(); };
+      let stopCapture: (() => void) | null = null;
+      const capture = (chip: HTMLElement, id: string, slot?: number) => {
+        stopCapture?.();
+        chip.textContent = 'Press keys…';
+        chip.classList.add('listening');
+        const onKey = (e: KeyboardEvent) => {
+          e.preventDefault(); e.stopImmediatePropagation();
+          if (e.key === 'Escape') { done(); render(); return; }
+          const c = comboOf(e);
+          if (!c) return;
+          const took = km.bind(id, c, slot);
+          note.textContent = took ? `${prettyCombo(c)} was moved from “${KEY_ACTIONS.find((x) => x.id === took)?.label}”` : '';
+          persist(); done(); render();
+        };
+        const done = () => { window.removeEventListener('keydown', onKey, true); stopCapture = null; };
+        window.addEventListener('keydown', onKey, true);
+        stopCapture = done;
+      };
+      const render = () => {
+        list.replaceChildren();
+        let group = '';
+        for (const a of KEY_ACTIONS) {
+          if (a.group !== group) { group = a.group; list.append(h('div', { class: 'kb-group' }, group)); }
+          const keys = km.keysOf(a.id);
+          const chips = keys.map((k, i) => {
+            const chip = h('button', { class: 'kb-chip', title: 'Click to change · right-click to remove' }, prettyCombo(k));
+            chip.onclick = () => capture(chip, a.id, i);
+            chip.oncontextmenu = (e: Event) => { e.preventDefault(); km.unbind(a.id, k); persist(); render(); };
+            return chip;
+          });
+          const add = h('button', { class: 'kb-add', title: 'Add a key' }, '+');
+          add.onclick = () => capture(add, a.id);
+          const custom = km.overrides[a.id] !== undefined;
+          const reset = h('button', { class: 'kb-reset', title: 'Reset to default', style: custom ? '' : 'visibility:hidden' }, '↺');
+          reset.onclick = () => { km.reset(a.id); persist(); render(); };
+          list.append(h('div', { class: 'kb-row' + (custom ? ' custom' : '') }, h('span', { class: 'kb-label' }, a.label), h('span', { class: 'kb-keys' }, ...chips, add), reset));
+        }
+      };
+      render();
+      const finish = () => { stopCapture?.(); close(null); };
+      return h('div', { class: 'modal-body settings' },
         h('label', { class: 'field' }, 'Mouse controls', preset),
-        h('label', { class: 'field' }, 'Autosave (for crash recovery)', auto),
-        h('p', { class: 'note' }, 'Autosave writes a recovery copy in the background; it never overwrites your file. It also runs when you switch to another window.'),
+        h('label', { class: 'field' }, 'Autosave (crash recovery copy)', auto),
+        h('div', { class: 'kb-head' }, h('b', null, 'Keybinds'), note),
+        list,
         h('div', { class: 'modal-foot' },
-          h('button', { class: 'primary', onclick: () => {
-            this.settings.mousePreset = preset.value as MousePreset;
-            this.settings.autosaveSec = +auto.value;
-            this.saveSettings();
-            this.applySettings();
-            close();
-          } }, 'Done'),
+          h('button', { onclick: () => { km.reset(); persist(); note.textContent = ''; render(); } }, 'Reset all keys'),
+          h('button', { class: 'primary', onclick: finish }, 'Done'),
         ),
       );
-    });
+    }, true);
   }
 
   private shortcutsDialog() {
-    const groups: [string, [string, string][]][] = [
-      ['Camera', [
-        ['Right-drag', 'Rotate'], ['Space + drag  /  middle-drag', 'Pan'], ['Scroll  /  W S', 'Zoom'],
-        ['A D Q E', 'Move'], ['5', 'Focus model'], ['Numpad 1 / 3 / 7 / 0', 'Front / right / top / iso'], [`${MOD} + G`, 'Grid'],
-      ]],
-      ['Brush', [
-        ['T / R / G', 'Attach / erase / paint'], ['M', 'Select'], ['V / F / B / L / K', 'Voxel / face / box / line / fill'],
-        ['1 / 2 / 3', 'Mirror X / Y / Z'], ['Alt + click', 'Pick colour'], ['[  /  ]', 'Previous / next colour'],
-      ]],
-      ['Edit', [
-        ['U', 'Full'], ['I', 'Fill'], ['Del', 'Clear (selection or all)'],
-        [`${MOD} + C / X / V`, 'Copy / cut / paste'], [`${MOD} + A / D / I`, 'Select all / none / invert'], ['Shift  /  Alt + Shift', 'Add / remove selection'],
-      ]],
-      ['Placing', [
-        ['Click / Enter', 'Place'], ['Arrows, PgUp / PgDn', 'Nudge'], ['R / Shift+R / Ctrl+R', 'Rotate'], ['Esc', 'Cancel'],
-      ]],
-      ['File', [
-        [`${MOD} + Z / Y`, 'Undo / redo'], [`${MOD} + S`, 'Save'], [`${MOD} + Shift + S`, 'Save as'], [`${MOD} + O`, 'Open'],
-        [`${MOD} + P`, 'New'], [`${MOD} + E`, 'Export'], ['F2', 'Model ↔ Render'],
-      ]],
-    ];
+    const groups = new Map<string, [string, string][]>();
+    groups.set('Mouse', [
+      ['Right-drag', 'Rotate'], ['Space + drag  /  middle-drag', 'Pan'], ['Scroll', 'Zoom'], ['Alt + click', 'Pick colour'],
+      ['Shift  /  Alt + Shift', 'Add / remove selection'], ['Arrows, PgUp / PgDn', 'Nudge paste'], ['Esc', 'Cancel'],
+    ]);
+    for (const a of KEY_ACTIONS) {
+      const k = this.keymap.keysOf(a.id).map(prettyCombo).join('  /  ');
+      if (!k) continue;
+      if (!groups.has(a.group)) groups.set(a.group, []);
+      groups.get(a.group)!.push([k, a.label]);
+    }
     modal<void>('Shortcuts', () => h('div', { class: 'modal-body shortcuts' },
-      ...groups.map(([g, rows]) => h('div', { class: 'sc-group' }, h('h4', null, g),
+      ...[...groups].map(([g, rows]) => h('div', { class: 'sc-group' }, h('h4', null, g),
         ...rows.map(([k, d]) => h('div', { class: 'sc-row' }, h('kbd', null, k), h('span', null, d))))),
+      h('p', { class: 'note' }, 'Change keys in Settings.'),
     ), true);
   }
 
@@ -1846,86 +1884,43 @@ export class App {
       }
       if (ed.floating && mod && k === 'r') { ed.rotateFloat(2); e.preventDefault(); return; }
 
-      // keymap
-      if (mod) {
-        switch (k) {
-          case 'z': e.shiftKey ? this.redo() : this.undo(); break;
-          case 'y': this.redo(); break;
-          case 's': e.shiftKey ? this.saveAs() : this.save(); break;
-          case 'o': this.open(); break;
-          case 'p': e.shiftKey ? this.saveAs() : this.newDoc(); break;
-          case 'n': this.newDoc(); break;
-          case 'e': this.exportDialog(); break;
-          case 'c': ed.copy(); break;
-          case 'x': ed.cut(); break;
-          case 'v': ed.paste(e.shiftKey); break;
-          case 'a': ed.selectAll(); break;
-          case 'd': ed.selectNone(); break;
-          case 'i': ed.invertSelection(); break;
-          case 'g': this.toggleGrid(); break;
-          case '1': case '2': case '3': ed.toggleMirror(+k - 1); break;
-          case '=': case '+': this.settings.uiScale = Math.min(2, +(this.settings.uiScale + 0.125).toFixed(3)); this.saveSettings(); break;
-          case '-': this.settings.uiScale = Math.max(0.75, +(this.settings.uiScale - 0.125).toFixed(3)); this.saveSettings(); break;
-          case 'q': this.requestClose(); break;
-          case ',': this.settingsDialog(); break;
-          default: handled = false;
-        }
-        if (!handled && e.code.startsWith('Numpad')) handled = this.numpad(e.code, true);
-      } else if (e.code.startsWith('Numpad') && e.code !== 'NumpadEnter') {
-        handled = this.numpad(e.code, false);
-      } else {
-        const cam = this.vp.cam;
-        switch (e.key.length === 1 ? k : e.key) {
-          // brush type
-          case 't': ed.setAction('add'); break;
-          case 'r': ed.setAction('erase'); break;
-          case 'g': ed.setAction('paint'); break;
-          case 'm': ed.setTool('select'); break;
-          // brush mode
-          case 'v': ed.setBrush('voxel'); break;
-          case 'f': ed.setBrush('face'); break;
-          case 'b': ed.setBrush('box'); break;
-          case 'l': ed.setBrush('line'); break;
-          case 'k': ed.setBrush('fill'); break;
-          // mirror
-          case '1': case '2': case '3': ed.toggleMirror(+k - 1); break;
-          // edit
-          case 'u': this.opFull(); break;
-          case 'i': this.opPaintAll(); break;
-          case 'Delete': case 'Backspace': this.opClear(); break;
-          // camera
-          case '5': this.frame(); break;
-          case 'w': cam.zoomBy(0.85); break;
-          case 's': cam.zoomBy(1 / 0.85); break;
-          case 'a': cam.panBy(-60, 0); break;
-          case 'd': cam.panBy(60, 0); break;
-          case 'q': cam.panBy(0, -60); break;
-          case 'e': cam.panBy(0, 60); break;
-          case 'F2': this.setMode(this.mode === 'model' ? 'render' : 'model'); break;
-          case '[': ed.setColor(ed.color - 1); break;
-          case ']': ed.setColor(ed.color + 1); break;
-          case 'Escape': ed.escape(); closeMenus(); break;
-          case 'Enter': ed.enter(); break;
-          case '?': this.shortcutsDialog(); break;
-          case 'F11': this.api.toggleFullscreen(); break;
-          default: handled = false;
-        }
+      // keymap (rebindable in Settings)
+      const combo = comboOf(e);
+      const id = combo ? this.keymap.actionFor(combo) : undefined;
+      if (id) { this.runAction(id); e.preventDefault(); return; }
+      switch (e.key) {
+        case 'Escape': ed.escape(); closeMenus(); break;
+        case 'Enter': ed.enter(); break;
+        default: handled = false;
       }
       if (handled) e.preventDefault();
     });
   }
 
-  private numpad(code: string, mod: boolean): boolean {
-    const cam = this.vp.cam;
-    switch (code) {
-      case 'Numpad1': cam.view(mod ? 'back' : 'front'); return true;
-      case 'Numpad3': cam.view(mod ? 'left' : 'right'); return true;
-      case 'Numpad7': cam.view(mod ? 'bottom' : 'top'); return true;
-      case 'Numpad0': cam.view('iso'); return true;
-      case 'Numpad5': this.toggleOrtho(); return true;
-      case 'NumpadDecimal': this.frame(); return true;
-    }
-    return false;
+  runAction(id: string) {
+    const ed = this.ed, cam = this.vp.cam;
+    const ui = (d: number) => { this.settings.uiScale = Math.min(2, Math.max(0.75, +(this.settings.uiScale + d).toFixed(3))); this.saveSettings(); };
+    const acts: Record<string, () => void> = {
+      new: () => this.newDoc(), open: () => this.open(), save: () => this.save(), saveAs: () => this.saveAs(),
+      export: () => this.exportDialog(), settings: () => this.settingsDialog(), quit: () => this.requestClose(),
+      undo: () => this.undo(), redo: () => this.redo(), copy: () => ed.copy(), cut: () => ed.cut(),
+      paste: () => ed.paste(), pasteInPlace: () => ed.paste(true),
+      full: () => this.opFull(), fill: () => this.opPaintAll(), clear: () => this.opClear(),
+      selectAll: () => ed.selectAll(), selectNone: () => ed.selectNone(), selectInvert: () => ed.invertSelection(),
+      attach: () => ed.setAction('add'), erase: () => ed.setAction('erase'), paint: () => ed.setAction('paint'), select: () => ed.setTool('select'),
+      brushVoxel: () => ed.setBrush('voxel'), brushFace: () => ed.setBrush('face'), brushBox: () => ed.setBrush('box'),
+      brushLine: () => ed.setBrush('line'), brushFill: () => ed.setBrush('fill'),
+      mirrorX: () => ed.toggleMirror(0), mirrorY: () => ed.toggleMirror(1), mirrorZ: () => ed.toggleMirror(2),
+      colorPrev: () => ed.setColor(ed.color - 1), colorNext: () => ed.setColor(ed.color + 1),
+      frame: () => this.frame(), zoomIn: () => cam.zoomBy(0.85), zoomOut: () => cam.zoomBy(1 / 0.85),
+      panLeft: () => cam.panBy(-60, 0), panRight: () => cam.panBy(60, 0), panUp: () => cam.panBy(0, -60), panDown: () => cam.panBy(0, 60),
+      viewFront: () => cam.view('front'), viewBack: () => cam.view('back'), viewRight: () => cam.view('right'), viewLeft: () => cam.view('left'),
+      viewTop: () => cam.view('top'), viewBottom: () => cam.view('bottom'), viewIso: () => cam.view('iso'), ortho: () => this.toggleOrtho(),
+      grid: () => this.toggleGrid(), mode: () => this.setMode(this.mode === 'model' ? 'render' : 'model'),
+      fullscreen: () => this.api.toggleFullscreen(), uiBigger: () => ui(0.125), uiSmaller: () => ui(-0.125),
+      shortcuts: () => this.shortcutsDialog(),
+    };
+    acts[id]?.();
   }
 }
 
