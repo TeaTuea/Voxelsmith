@@ -53,6 +53,10 @@ export class Viewport {
     this.scene.background = new THREE.Color(0x24262b);
 
     this.cam = new OrbitCamera(canvas, () => this.requestRender());
+    this.cam.pivotHint = () => {
+      const b = this.doc.grid.bounds();
+      return b ? new THREE.Vector3((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2) : null;
+    };
 
     const hemi = new THREE.HemisphereLight(0xffffff, 0x50545e, 0.95);
     this.scene.add(hemi);

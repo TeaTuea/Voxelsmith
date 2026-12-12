@@ -51,7 +51,7 @@ export class OrbitCamera {
 
   /** Returns 'orbit' | 'pan' | null for this pointer event under the active preset. */
   private modeFor(e: PointerEvent): 'orbit' | 'pan' | null {
-    if (this.spaceHeld && e.button === 0) return e.shiftKey ? 'pan' : 'orbit';
+    if (this.spaceHeld && e.button === 0) return e.shiftKey ? 'orbit' : 'pan';
     if (this.preset === 'blender') {
       if (e.button === 1) return e.shiftKey ? 'pan' : 'orbit';
       if (e.button === 2) return 'pan';
@@ -64,11 +64,33 @@ export class OrbitCamera {
     return null;
   }
 
+  /** Centre of the model, so rotating and zooming happen around it (set by the viewport). */
+  pivotHint: () => THREE.Vector3 | null = () => null;
+
+  /**
+   * Slide the pivot along the view ray to the model's depth. The picture doesn't
+   * change, but rotating/zooming now turns around the model instead of swinging it.
+   */
+  repivot() {
+    if (this.orthographic) return;
+    const c = this.pivotHint();
+    if (!c) return;
+    this.update();
+    const p = this.persp.position.clone();
+    const dir = this.target.clone().sub(p).normalize();
+    const t = c.clone().sub(p).dot(dir);
+    if (t < 1) return;
+    this.target.copy(p).addScaledVector(dir, t);
+    this.dist = t;
+    this.markChanged();
+  }
+
   private down(e: PointerEvent) {
     const mode = this.modeFor(e);
     if (!mode) return;
     e.preventDefault();
     this.anim = null;
+    if (mode === 'orbit') this.repivot();
     this.drag = { mode, x: e.clientX, y: e.clientY };
   }
 
@@ -96,6 +118,7 @@ export class OrbitCamera {
 
   private wheel(e: WheelEvent) {
     e.preventDefault();
+    this.repivot();
     const f = Math.exp(Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY), 120) * 0.0015);
     this.dist = Math.max(1, Math.min(5000, this.dist * f));
     this.anim = null;
@@ -106,6 +129,7 @@ export class OrbitCamera {
   /** Drive the camera from outside (navigation widget). */
   orbitBy(dx: number, dy: number) {
     this.anim = null;
+    if (!this.drag) this.repivot();
     this.yaw -= dx * 0.008;
     this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.008 * (this.invertY ? -1 : 1)));
     this.markChanged();
@@ -121,6 +145,7 @@ export class OrbitCamera {
   }
   zoomBy(f: number) {
     this.anim = null;
+    this.repivot();
     this.dist = Math.max(1, Math.min(5000, this.dist * f));
     this.markChanged();
   }
