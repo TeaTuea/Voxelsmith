@@ -24,7 +24,7 @@ interface Floating {
 }
 
 type Op =
-  | { kind: 'stroke'; axis: number; layer: number; visited: Set<string>; last: Vec3 | null }
+  | { kind: 'stroke'; axis: number; layer: number; visited: Set<string>; last: Vec3 | null; downX: number; downY: number; t0: number; dragging: boolean }
   | { kind: 'box'; phase: 'rect' | 'height'; a: Vec3; b: Vec3; axis: number; dir: number; height: number; origin: THREE.Vector3; clickMode?: boolean; downX: number; downY: number }
   | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number; clickMode?: boolean; downX: number; downY: number }
   | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
@@ -319,7 +319,7 @@ export class Editor {
     switch (this.brush) {
       case 'voxel':
         this.doc.begin(`${label} voxels`);
-        this.op = { kind: 'stroke', axis, layer: t[axis], visited: new Set([key(...t)]), last: t };
+        this.op = { kind: 'stroke', axis, layer: t[axis], visited: new Set([key(...t)]), last: t, downX: e.clientX, downY: e.clientY, t0: performance.now(), dragging: false };
         this.apply(t);
         break;
       case 'box':
@@ -365,6 +365,13 @@ export class Editor {
 
     switch (op.kind) {
       case 'stroke': {
+        // a click with a little hand jitter must not paint a second cell:
+        // only continue the stroke once the mouse has really moved
+        if (!op.dragging) {
+          const moved = Math.hypot(e.clientX - op.downX, e.clientY - op.downY);
+          if (moved < 7 || performance.now() - op.t0 < 90) { this.updateHover(e); break; }
+          op.dragging = true;
+        }
         if (this.action === 'paint') {
           const h = this.vp.pick(e.clientX, e.clientY, false);
           if (h?.voxel) {

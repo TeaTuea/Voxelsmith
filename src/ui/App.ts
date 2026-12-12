@@ -568,6 +568,7 @@ export class App {
           oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, { path: d.path, name: d.name, dir: true }, d.path); },
         }, h('span', { class: 'tw' }), d.name);
         this.dragTarget(row, d.path);
+        this.projItems.set(row, { path: d.path, name: d.name, dir: true });
         rows.push(row);
         if (open) await walk(d.path, depth + 1);
       }
@@ -580,6 +581,7 @@ export class App {
           oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.projMenu(e, { path: f.path, name: f.name, dir: false }, dir); },
           ondragstart: (e: DragEvent) => { e.dataTransfer!.setData('text/x-vsmith-path', f.path); },
         }, f.name.replace(/\.(vsmith|vox)$/i, ''));
+        this.projItems.set(row, { path: f.path, name: f.name, dir: false });
         if (f.thumb) row.addEventListener('mouseenter', () => this.showThumb(row, f.thumb!), { once: false });
         rows.push(row);
       }
@@ -587,6 +589,20 @@ export class App {
     if (rootOpen) await walk(this.projectsDir, 1);
     if (serial !== this.projRefreshing) return; // a newer refresh started
     this.el.projList.replaceChildren(...rows);
+  }
+
+  private projItems = new WeakMap<HTMLElement, { path: string; name: string; dir: boolean }>();
+
+  /** F2 renames, Delete trashes the focused or hovered project row. */
+  private projKey(e: KeyboardEvent) {
+    if (e.key !== 'F2' && e.key !== 'Delete') return false;
+    const row = (document.activeElement?.closest('.tree-row') ?? this.el.projList.querySelector('.tree-row:hover')) as HTMLElement | null;
+    const item = row && this.projItems.get(row);
+    if (!item) return false;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'F2') this.projRename(item); else this.projDelete(item);
+    return true;
   }
 
   private thumbTip: HTMLElement | null = null;
@@ -1782,6 +1798,7 @@ export class App {
       const t = e.target as HTMLElement;
       if (t.closest('input, textarea, select, .modal')) return;
       if (document.querySelector('.modal-back')) return;
+      if (this.projKey(e)) return;
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       const ed = this.ed;
