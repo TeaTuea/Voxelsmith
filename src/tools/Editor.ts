@@ -41,6 +41,10 @@ const MAX_FLOOD = 2_000_000;
 export class Editor {
   action: Action = 'add';
   brush: Brush = 'voxel';
+  /** in an animation, moving objects changes only this frame and later ones */
+  animMove = false;
+  /** box brush grows out from the first click in both directions */
+  fromCenter = false;
   /** circle/sphere brushes make shells instead of solids */
   hollow = false;
   tool: Tool = 'brush';
@@ -222,6 +226,13 @@ export class Editor {
   private boxCells(op: Extract<Op, { kind: 'box' }>): [Vec3, Vec3] {
     const lo = [Math.min(op.a[0], op.b[0]), Math.min(op.a[1], op.b[1]), Math.min(op.a[2], op.b[2])] as Vec3;
     const hi = [Math.max(op.a[0], op.b[0]), Math.max(op.a[1], op.b[1]), Math.max(op.a[2], op.b[2])] as Vec3;
+    if (this.fromCenter && !op.select) {
+      for (let a = 0; a < 3; a++) {
+        if (a === op.axis) continue;
+        const r = Math.abs(op.b[a] - op.a[a]);
+        lo[a] = op.a[a] - r; hi[a] = op.a[a] + r;
+      }
+    }
     const ext = (op.height - 1) * op.dir;
     if (ext > 0) hi[op.axis] += ext; else lo[op.axis] += ext;
     return [lo, hi];
@@ -491,8 +502,10 @@ export class Editor {
     const ids = this.objSelection.size ? [...this.objSelection] : [this.doc.activeObject.id];
     const locked = this.doc.objects.filter((o) => ids.includes(o.id) && this.doc.isLocked(o));
     if (locked.length) { this.onToast('Locked layer'); return; }
-    this.doc.moveObjects(ids, d);
+    this.doc.moveObjects(ids, d, 'Move object', this.animMove);
   }
+  /** Picked objects, or the active one. */
+  pickedIds() { return this.objSelection.size ? [...this.objSelection] : [this.doc.activeObject.id]; }
 
   private selMode(e: PointerEvent | KeyboardEvent): 'replace' | 'add' | 'sub' {
     // Shift adds, Alt+Shift removes (Ctrl also removes)
@@ -670,7 +683,7 @@ export class Editor {
       case 'objDrag':
         this.op = null;
         this.vp.setObjectOffset(null);
-        if (op.moved) this.doc.moveObjects(op.ids, op.d, op.ids.length > 1 ? 'Move objects' : 'Move object');
+        if (op.moved) this.doc.moveObjects(op.ids, op.d, op.ids.length > 1 ? 'Move objects' : 'Move object', this.animMove);
         this.updateHint();
         break;
     }

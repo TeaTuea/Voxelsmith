@@ -140,11 +140,15 @@ export function readVox(data: Uint8Array): VoxReadResult {
         const mid = r.i32();
         const d = readDict(r);
         if (mid > 0 && mid < 256) {
-          const types: Record<string, MatType> = { _diffuse: 'diffuse', _metal: 'metal', _glass: 'glass', _emit: 'emit', _media: 'diffuse' };
+          const types: Record<string, MatType> = { _diffuse: 'diffuse', _metal: 'metal', _glass: 'glass', _emit: 'emit', _media: 'cloud', _plastic: 'plastic' };
           const m = materials[mid];
           let t: MatType = types[d._type] ?? 'diffuse';
-          // "_metal" with no metalness means plastic: render it as plain diffuse
-          if (d._type === '_metal' && !(+(d._metal ?? 0) > 0)) t = 'diffuse';
+          // "_metal" with no metalness is plastic
+          if (d._type === '_metal' && !(+(d._metal ?? 0) > 0)) t = 'plastic';
+          if (d._metal !== undefined && t === 'metal') m.metal = Math.max(0, Math.min(1, +d._metal));
+          if (d._sp !== undefined) m.spec = Math.max(0, Math.min(1, (+d._sp - 1)));
+          if (d._trans !== undefined) m.trans = Math.max(0, Math.min(1, +d._trans));
+          if (d._d !== undefined) m.density = Math.max(0, Math.min(1, +d._d * 10));
           if (d._type === '_blend') t = +(d._trans ?? 0) > 0 ? 'glass' : +(d._metal ?? 0) > 0.5 ? 'metal' : 'diffuse';
           m.type = t;
           if (d._rough !== undefined) m.rough = Math.max(0, Math.min(1, +d._rough));
@@ -517,8 +521,10 @@ export function writeVoxScene(objects: VoxObject[], palette: Palette, materials?
       const m = materials[i];
       if (m.type === 'diffuse') continue;
       const d: Record<string, string> = { _type: '_' + m.type };
-      if (m.type === 'metal') { d._metal = '1'; d._rough = String(m.rough); }
-      if (m.type === 'glass') { d._trans = '1'; d._rough = String(m.rough); d._ior = String(+(m.ior - 1).toFixed(3)); }
+      if (m.type === 'metal') { d._metal = String(m.metal); d._rough = String(m.rough); }
+      if (m.type === 'plastic') { d._type = '_metal'; d._metal = '0'; d._rough = String(m.rough); d._sp = String(1 + m.spec); }
+      if (m.type === 'cloud') { d._type = '_media'; d._media_type = '_scatter'; d._d = String(m.density / 10); }
+      if (m.type === 'glass') { d._trans = String(m.trans); d._rough = String(m.rough); d._ior = String(+(m.ior - 1).toFixed(3)); }
       if (m.type === 'emit') { d._emit = String(Math.min(1, m.emit / 2)); d._flux = m.emit > 2 ? String(Math.ceil(Math.log10(m.emit / 2))) : '0'; }
       chunk(w, 'MATL', (w) => { w.i32(i); writeDict(w, d); });
     }

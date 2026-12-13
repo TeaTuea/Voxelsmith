@@ -364,8 +364,10 @@ export class VoxDocument {
 
   // ---- moving whole objects ----
   /** Shift objects by `d` (instances just change their offset). One undo step. */
-  moveObjects(ids: number[], d: Vec3, label = 'Move object') {
+  /** perFrame: in an animation, move only this frame and the ones after it */
+  moveObjects(ids: number[], d: Vec3, label = 'Move object', perFrame = false) {
     if (!d[0] && !d[1] && !d[2]) return;
+    const from = perFrame && this.frameCount > 1 ? this.frame : 0;
     const objs = this.objects.filter((o) => ids.includes(o.id));
     const shiftGrid = (g: VoxelGrid, s: number) => {
       const cells: [number, number, number, number][] = [];
@@ -381,7 +383,7 @@ export class VoxDocument {
           const off = o.offset ?? [0, 0, 0];
           o.offset = [off[0] + d[0] * s, off[1] + d[1] * s, off[2] + d[2] * s];
           o.srcGrid = undefined;
-        } else for (const g of o.frames ?? [o.grid]) shiftGrid(g, s);
+        } else for (const g of (o.frames ?? [o.grid]).slice(from)) shiftGrid(g, s);
       }
       // copies of a moved original stay where they are
       for (const o of this.objects) if (o.instanceOf !== undefined && moved.has(o.instanceOf) && !ids.includes(o.id)) {
@@ -394,6 +396,57 @@ export class VoxDocument {
       this.emit('voxels'); this.emit('selection'); this.emit('bounds'); this.emit('objects');
     };
     this.history.exec(new FnCommand(label, () => apply(1), () => apply(-1)));
+  }
+
+  /** Turn objects 90° about their own centre (axis 0 x, 1 y, 2 z; dir ±1), all frames. */
+  rotateObjects(ids: number[], axis: number, dir: 1 | -1) {
+    const objs = this.objects.filter((o) => ids.includes(o.id) && o.instanceOf === undefined);
+    if (!objs.length) return;
+    const u = (axis + 1) % 3, v = (axis + 2) % 3;
+    const turn = (g: VoxelGrid, sgn: number) => {
+      const b = g.bounds();
+      if (!b) return;
+      const c = [0, 1, 2].map((a) => (b.min[a] + b.max[a]) / 2);
+      const cells: [number, number, number, number][] = [];
+      g.forEach((x, y, z, val) => cells.push([x, y, z, val]));
+      for (const [x, y, z] of cells) g.set(x, y, z, 0);
+      // centre may sit on a half cell; keep the floor where it was
+      const out: [number[], number][] = cells.map(([x, y, z, val]) => {
+        const p = [x - c[0], y - c[1], z - c[2]];
+        const q = [...p];
+        if (sgn > 0) { q[u] = -p[v]; q[v] = p[u]; } else { q[u] = p[v]; q[v] = -p[u]; }
+        return [q.map((k, a) => Math.floor(k + c[a])), val];
+      });
+      let minY = Infinity;
+      for (const [q] of out) minY = Math.min(minY, q[1]);
+      const dy = b.min[1] - minY;
+      for (const [q, val] of out) g.set(q[0], q[1] + dy, q[2], val);
+    };
+    const apply = (sgn: number) => {
+      this.end();
+      for (const o of objs) for (const g of o.frames ?? [o.grid]) turn(g, sgn);
+      this.syncInstances();
+      this.selection.clear();
+      this.emit('voxels'); this.emit('selection'); this.emit('bounds'); this.emit('objects');
+    };
+    // turning back exactly undoes it only for even sizes, so keep copies
+    const before = objs.map((o) => (o.frames ?? [o.grid]).map((g) => g.clone()));
+    let after: VoxelGrid[][] | null = null;
+    const restore = (src: VoxelGrid[][]) => {
+      this.end();
+      objs.forEach((o, i) => (o.frames ?? [o.grid]).forEach((g, k) => {
+        const cells: [number, number, number][] = [];
+        g.forEach((x, y, z) => cells.push([x, y, z]));
+        for (const [x, y, z] of cells) g.set(x, y, z, 0);
+        src[i][k].forEach((x, y, z, val) => g.set(x, y, z, val));
+      }));
+      this.syncInstances();
+      this.emit('voxels'); this.emit('bounds'); this.emit('objects');
+    };
+    this.history.exec(new FnCommand(`Rotate ${'XYZ'[axis]}`, () => {
+      if (after) restore(after);
+      else { apply(dir); after = objs.map((o) => (o.frames ?? [o.grid]).map((g) => g.clone())); }
+    }, () => restore(before)));
   }
 
   // ---- animation ----
@@ -490,6 +543,41 @@ export class VoxDocument {
     const list = this.objects.slice();
     list.splice(i + 1, 0, o);
     this.objectsCmd('Duplicate object', list, o);
+  }
+  /** Copies of objects for the object clipboard. */
+  copyObjects(ids: number[]): SceneObject[] {
+    this.syncInstances();
+    return this.objects.filter((o) => ids.includes(o.id)).map((o) => ({
+      ...o, grid: o.grid.clone(), frames: o.frames?.map((g) => g.clone()), srcGrid: undefined, srcRev: undefined,
+    }));
+  }
+  /** Add clipboard objects; asInstances links them to the originals (when those still exist). */
+  pasteObjects(items: SceneObject[], asInstances = false) {
+    if (!items.length) return [];
+    const list = this.objects.slice();
+    const made: SceneObject[] = [];
+    for (const it of items) {
+      const src = asInstances ? this.objects.find((o) => o.id === it.id && o.instanceOf === undefined) : undefined;
+      const o: SceneObject = {
+        ...newObject(this.uniqueName(it.name || 'obj'), it.grid.clone(), true),
+        layer: it.layer, rot: it.rot, group: it.group,
+        frames: it.frames ? it.frames.map((g) => g.clone()) : undefined,
+      };
+      if (o.frames) o.grid = o.frames[Math.min(this.frame, o.frames.length - 1)];
+      if (src) { o.instanceOf = src.id; o.offset = [0, 0, 0]; o.frames = undefined; }
+      list.push(o);
+      made.push(o);
+    }
+    this.objectsCmd(made.length > 1 ? 'Paste objects' : 'Paste object', list, made[made.length - 1]);
+    if (asInstances) this.syncInstances();
+    return made;
+  }
+  /** Delete several objects in one step. */
+  deleteObjects(ids: number[]) {
+    const list = this.objects.filter((o) => !ids.includes(o.id));
+    if (!list.length) { this.deleteObject(); return; }
+    this.syncInstances();
+    this.objectsCmd(ids.length > 1 ? 'Delete objects' : 'Delete object', list, list[0]);
   }
   deleteObject(i = this.active) {
     if (this.objects.length <= 1) { this.history.exec(new VoxelEditClear(this.grid)); this.emit('voxels'); return; }

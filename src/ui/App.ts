@@ -8,7 +8,9 @@ import { DEFAULT_EXPORT, exportGLB, exportOBJ, exportPLY, type MeshExportOptions
 import { isProject, readProject, writeProject } from '../io/native';
 import { detectFormat, exportPalette, importPalette, PALETTE_FORMATS, type PaletteFormat } from '../io/palette-io';
 import { readVox, writeVox, writeVoxScene, type VoxObject, type VoxLayer } from '../io/vox';
-import { slicesPNG, smoothOBJ, writeQB, writeSchematic, writeXRAW } from '../io/extra-export';
+import { cubesOBJ, image2D, isoPixel, pointsPLY, slicesPNG, smoothOBJ, writeQB, writeSchematic, writeXRAW } from '../io/extra-export';
+import { BUILTIN_SHADERS, parseShader, runShader, type ShaderDef } from '../core/Shaders';
+import * as THREE from 'three';
 import * as GEN from '../core/Generators';
 import type { MousePreset } from '../render/OrbitCamera';
 import { Viewport } from '../render/Viewport';
@@ -34,8 +36,12 @@ interface Settings {
   uiScale: number;
   keys: KeyOverrides;
   seeThroughGlass: boolean;
+  edges: boolean;
+  wire: boolean;
+  shadows: boolean;
+  showBounds: boolean;
 }
-const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, keys: {}, seeThroughGlass: false, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
+const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, keys: {}, seeThroughGlass: false, edges: false, wire: false, shadows: false, showBounds: true, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
 
 const MODEL_FILTERS = [
   { name: 'Voxel models', extensions: ['vox', 'vsmith'] },
@@ -63,7 +69,7 @@ export class App {
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
   dock = new Dock({
-    cols: { pal: ['palette', 'colour'], tools: ['tools', 'material'], edit: ['edit', 'anim', 'light', 'output'], right: ['projects', 'objects', 'layers', 'history'] },
+    cols: { pal: ['palette', 'colour'], tools: ['tools', 'material'], edit: ['edit', 'anim', 'light', 'lens', 'effects', 'output'], right: ['projects', 'objects', 'layers', 'history'] },
     collapsed: [],
     widths: { pal: 196, tools: 128, edit: 150, right: 210 },
   });
@@ -78,7 +84,7 @@ export class App {
     this.ed = new Editor(this.doc, this.vp);
     const nav = new NavGizmo(this.vp.cam);
     this.el.canvas.parentElement!.append(nav.el);
-    this.vp.onCameraChange = () => { nav.draw(); this.pt?.reset(); };
+    this.vp.onCameraChange = () => { nav.draw(); if (this.pt) { this.pt.focusTarget.copy(this.vp.cam.target); this.pt.reset(); } };
     this.ed.onChange = () => this.queue('editor');
     this.ed.onHint = (s) => (this.el.hint.textContent = s);
     this.ed.onToast = toast;
@@ -260,6 +266,8 @@ export class App {
     );
     const hollowBtn = h('button', { 'data-v': 'hollow', title: `Hollow circles, cylinders and spheres  (${this.keymap.label('hollow')})`, onclick: () => this.ed.toggleHollow() }, icon(ICONS.hollow), h('span', null, 'Hollow'));
     brush.el.append(hollowBtn);
+    const centerBtn = h('button', { 'data-v': 'center', title: `Box grows from the first click both ways  (${this.keymap.label('fromCenter')})`, onclick: () => this.runAction('fromCenter') }, icon(ICONS.center), h('span', null, 'Centre'));
+    brush.el.append(centerBtn);
     const modeBtns = (['add', 'erase', 'paint'] as Action[]).map((a) =>
       h('button', { 'data-v': a, title: `${{ add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]}  (${this.keymap.label({ add: 'attach', erase: 'erase', paint: 'paint' }[a])})`, onclick: () => this.ed.setAction(a) },
         { add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]));
@@ -293,6 +301,8 @@ export class App {
       modeBtns.forEach((b) => b.classList.toggle('on', b.dataset.v === on));
       hollowBtn.classList.toggle('on', this.ed.hollow);
       hollowBtn.style.display = this.ed.tool === 'brush' && (this.ed.brush === 'circle' || this.ed.brush === 'sphere') ? '' : 'none';
+      centerBtn.classList.toggle('on', this.ed.fromCenter);
+      centerBtn.style.display = this.ed.tool === 'brush' && this.ed.brush === 'box' ? '' : 'none';
       mirrorBtns.forEach((b, i) => b.classList.toggle('on', this.ed.mirror[i]));
     });
 
@@ -350,6 +360,7 @@ export class App {
           eb('Crop', 'Delete voxels outside the fixed size', () => this.cropToBounds()),
           eb('Center', 'Center the model on the grid', () => this.recenter()),
           eb('Move', 'Move selection (M)', () => this.ed.moveSelection()),
+          eb('Resize', 'Scale to any size', () => this.resizeDialog()),
         )),
         this.el.selInfo = h('div', { class: 'sel-info' }),
       ),
@@ -404,6 +415,21 @@ export class App {
           this.pt.onProgress = (n) => {
             this.el.samples.textContent = `${n} / ${this.doc.render.maxSamples}`;
           };
+          // Ctrl+click: focus the lens on that point
+          this.pt.canvas.addEventListener('pointerdown', (e) => {
+            if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return;
+            const r = this.pt!.canvas.getBoundingClientRect();
+            const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+            const rc = new THREE.Raycaster();
+            rc.setFromCamera(ndc, this.vp.cam.camera);
+            const hit = this.vp.castRay(rc.ray, this.doc.merged());
+            if (!hit) return;
+            const p = new THREE.Vector3(hit.pos[0] + 0.5, hit.pos[1] + 0.5, hit.pos[2] + 0.5);
+            const camPos = new THREE.Vector3().setFromMatrixPosition(this.vp.cam.camera.matrixWorld);
+            this.doc.setRender({ focus: +camPos.distanceTo(p).toFixed(1) });
+            this.renderRenderPanels();
+            e.preventDefault(); e.stopPropagation();
+          }, true);
         } catch (err) {
           this.error('Render mode is not available', err);
           return;
@@ -440,7 +466,38 @@ export class App {
     if (this.ptPalDirty) { pt.setPalette(this.doc.palette, this.doc.materials); this.ptPalDirty = false; }
     pt.camera = this.vp.cam.camera;
     pt.settings = this.doc.render;
+    pt.focusTarget.copy(this.vp.cam.target);
+    this.ensureEnvironment();
     pt.reset();
+  }
+
+  /** Load the HDR sky image named in the render settings, if it is not loaded yet. */
+  private async ensureEnvironment() {
+    const pt = this.pt, r = this.doc.render;
+    if (!pt || r.env !== 'hdri' || !r.envPath || pt.environmentKey === r.envPath) return;
+    try {
+      const { readHDR } = await import('../io/hdr');
+      const f = await this.api.readFile(r.envPath);
+      pt.setEnvironment(readHDR(f.data), r.envPath);
+    } catch (err) {
+      pt.setEnvironment(null, r.envPath);
+      toast(`Could not load sky image: ${(err as Error).message}`);
+    }
+  }
+
+  private async chooseEnvironment() {
+    const f = await this.api.openFile([{ name: 'HDR image', extensions: ['hdr'] }], 'Sky image', await this.magicaDir('ibl'));
+    if (!f) return;
+    this.doc.setRender({ env: 'hdri', envPath: f.path });
+    this.ensureEnvironment();
+    this.renderRenderPanels();
+  }
+
+  /** a sub-folder of a local MagicaVoxel install, if one is found */
+  private magicaCache = new Map<string, string | undefined>();
+  private async magicaDir(sub: string): Promise<string | undefined> {
+    if (!this.magicaCache.has(sub)) this.magicaCache.set(sub, (await this.api.magicaDir(sub).catch(() => null)) ?? undefined);
+    return this.magicaCache.get(sub);
   }
 
   private buildRenderPanels() {
@@ -463,31 +520,66 @@ export class App {
     };
 
     // ---- material of the active colour
-    const types: [MatType, string][] = [['diffuse', 'Diffuse'], ['metal', 'Metal'], ['glass', 'Glass'], ['emit', 'Emit']];
+    const types: [MatType, string][] = [['diffuse', 'Diffuse'], ['metal', 'Metal'], ['glass', 'Glass'], ['emit', 'Emit'], ['plastic', 'Plastic'], ['cloud', 'Cloud']];
     const M = () => this.doc.materials[this.ed.color];
     const putM = (patch: Partial<Material>) => this.doc.setMaterial(this.ed.color, { ...M(), ...patch });
     const typeBtns = types.map(([t, l]) => h('button', { 'data-v': t, onclick: () => { putM({ type: t }); this.doc.sealMaterialEdit(); } }, l));
     const rough = slider('Rough', 0, 1, 0.01, () => M().rough, (v) => putM({ rough: v }), (v) => v.toFixed(2));
     const ior = slider('IOR', 1, 2.5, 0.01, () => M().ior, (v) => putM({ ior: v }), (v) => v.toFixed(2));
     const emit = slider('Power', 0, 20, 0.1, () => M().emit, (v) => putM({ emit: v }), (v) => v.toFixed(1));
+    const spec = slider('Shine', 0, 1, 0.01, () => M().spec, (v) => putM({ spec: v }), (v) => v.toFixed(2));
+    const metal = slider('Metal', 0, 1, 0.01, () => M().metal, (v) => putM({ metal: v }), (v) => v.toFixed(2));
+    const trans = slider('Clear', 0, 1, 0.01, () => M().trans, (v) => putM({ trans: v }), (v) => v.toFixed(2));
+    const dens = slider('Density', 0, 1, 0.01, () => M().density, (v) => putM({ density: v }), (v) => v.toFixed(2));
     this.el.matIdx = h('div', { class: 'mat-idx' });
     D.add({
       id: 'material', title: 'Material', mode: 'render',
-      body: h('div', { class: 'rpanel' }, this.el.matIdx, h('div', { class: 'g2' }, ...typeBtns), rough, ior, emit),
+      body: h('div', { class: 'rpanel' },
+        h('div', { class: 'mat-head' }, this.el.matIdx,
+          h('button', { class: 'icon-btn', title: `Copy material (${MOD}+C)`, onclick: () => this.runAction('mtlCopy') }, icon(ICONS.copy)),
+          h('button', { class: 'icon-btn', title: `Paste material (${MOD}+V)`, onclick: () => this.runAction('mtlPaste') }, icon(ICONS.paste)),
+          h('button', { class: 'icon-btn', title: `Reset material (${this.keymap.label('mtlReset')})`, onclick: () => this.runAction('mtlReset') }, icon(ICONS.undo))),
+        h('div', { class: 'g2' }, ...typeBtns), rough, metal, spec, ior, trans, emit, dens),
     });
     this.renderSyncers.push(() => {
       const m = M();
       typeBtns.forEach((b) => b.classList.toggle('on', b.dataset.v === m.type));
-      rough.style.display = m.type === 'metal' || m.type === 'glass' ? '' : 'none';
+      rough.style.display = m.type === 'metal' || m.type === 'glass' || m.type === 'plastic' ? '' : 'none';
       ior.style.display = m.type === 'glass' ? '' : 'none';
+      trans.style.display = m.type === 'glass' ? '' : 'none';
       emit.style.display = m.type === 'emit' ? '' : 'none';
+      metal.style.display = m.type === 'metal' ? '' : 'none';
+      spec.style.display = m.type === 'plastic' ? '' : 'none';
+      dens.style.display = m.type === 'cloud' ? '' : 'none';
       this.el.matIdx.innerHTML = '';
       this.el.matIdx.append(h('span', { class: 'dot', style: { background: toHex(this.doc.palette.get(this.ed.color)) } }), `#${this.ed.color}`);
     });
 
     // ---- light
+    const check = (label: string, get: () => boolean, put: (v: boolean) => void) => {
+      const inp = h('input', { type: 'checkbox', onchange: (e: Event) => put((e.target as HTMLInputElement).checked) });
+      this.renderSyncers.push(() => { inp.checked = get(); });
+      return h('label', { class: 'rrow' }, h('span', { class: 'rl' }, label), inp);
+    };
+    const pick = <K extends string>(label: string, opts: [K, string][], get: () => K, put: (v: K) => void) => {
+      const sel = h('select', { onchange: (e: Event) => put((e.target as HTMLSelectElement).value as K) }, ...opts.map(([v, l]) => h('option', { value: v }, l)));
+      this.renderSyncers.push(() => { sel.value = get(); });
+      return h('label', { class: 'rrow' }, h('span', { class: 'rl' }, label), sel);
+    };
     const ground = h('input', { type: 'checkbox', onchange: (e: Event) => set({ ground: (e.target as HTMLInputElement).checked }) });
     this.renderSyncers.push(() => { ground.checked = R().ground; });
+    const envName = h('span', { class: 'rv env-name' });
+    this.renderSyncers.push(() => { envName.textContent = R().envPath.split(/[\\/]/).pop() || '—'; envName.title = R().envPath; });
+    const envRow = h('div', { class: 'rrow' }, h('span', { class: 'rl' }, 'Image'),
+      h('button', { class: 'small', onclick: () => this.chooseEnvironment() }, 'Load…'), envName);
+    const envGrad = [color('Top', () => R().skyTop, (v) => set({ skyTop: v })), color('Bottom', () => R().skyBottom, (v) => set({ skyBottom: v }))];
+    const envImg = [envRow, slider('Turn', 0, 360, 1, () => R().envRotation, (v) => set({ envRotation: v }), (v) => `${v}°`)];
+    const envK = slider('Bright', 0, 4, 0.05, () => R().envIntensity, (v) => set({ envIntensity: v }), (v) => v.toFixed(2));
+    this.renderSyncers.push(() => {
+      for (const e of envGrad) e.style.display = R().env === 'gradient' ? '' : 'none';
+      for (const e of envImg) e.style.display = R().env === 'hdri' ? '' : 'none';
+      envK.style.display = R().env === 'gradient' ? 'none' : '';
+    });
     D.add({
       id: 'light', title: 'Light', mode: 'render',
       body: h('div', { class: 'rpanel' },
@@ -498,12 +590,40 @@ export class App {
         slider('Soft', 0, 20, 0.5, () => R().sunSoftness, (v) => set({ sunSoftness: v }), (v) => `${v}°`),
         color('Colour', () => R().sunColor, (v) => set({ sunColor: v })),
         h('div', { class: 'esec-t' }, 'Sky'),
+        pick('Type', [['gradient', 'Gradient'], ['atmosphere', 'Atmosphere'], ['hdri', 'HDR image']], () => R().env, (v) => { set({ env: v }); this.ensureEnvironment(); }),
         slider('Power', 0, 3, 0.05, () => R().skyIntensity, (v) => set({ skyIntensity: v }), (v) => v.toFixed(2)),
-        color('Top', () => R().skyTop, (v) => set({ skyTop: v })),
-        color('Bottom', () => R().skyBottom, (v) => set({ skyBottom: v })),
+        ...envGrad, ...envImg, envK,
+        h('div', { class: 'esec-t' }, 'Fog'),
+        slider('Amount', 0, 1, 0.01, () => R().fog, (v) => set({ fog: v }), (v) => v.toFixed(2)),
+        color('Colour', () => R().fogColor, (v) => set({ fogColor: v })),
         h('div', { class: 'esec-t' }, 'Ground'),
         h('label', { class: 'rrow' }, h('span', { class: 'rl' }, 'Show'), ground),
+        check('Grid', () => R().groundGrid, (v) => set({ groundGrid: v })),
         color('Colour', () => R().groundColor, (v) => set({ groundColor: v })),
+      ),
+    });
+
+    // ---- lens
+    D.add({
+      id: 'lens', title: 'Camera', mode: 'render',
+      body: h('div', { class: 'rpanel' },
+        slider('FOV', 0, 120, 1, () => R().fov, (v) => set({ fov: v }), (v) => (v ? `${v}°` : 'view')),
+        slider('Blur', 0, 1, 0.01, () => R().aperture, (v) => set({ aperture: v }), (v) => (v ? v.toFixed(2) : 'off')),
+        slider('Focus', 0, 400, 0.5, () => R().focus, (v) => set({ focus: v }), (v) => (v ? v.toFixed(1) : 'centre')),
+        h('div', { class: 'rhint' }, 'Focus: Ctrl+click the model'),
+      ),
+    });
+
+    // ---- effects
+    D.add({
+      id: 'effects', title: 'Effects', mode: 'render',
+      body: h('div', { class: 'rpanel' },
+        slider('Bloom', 0, 2, 0.01, () => R().bloom, (v) => set({ bloom: v }), (v) => v.toFixed(2)),
+        slider('Thresh', 0, 4, 0.05, () => R().bloomThreshold, (v) => set({ bloomThreshold: v }), (v) => v.toFixed(2)),
+        slider('Radius', 1, 32, 1, () => R().bloomRadius, (v) => set({ bloomRadius: v })),
+        pick('Tone', [['aces', 'ACES'], ['filmic', 'Filmic'], ['linear', 'Linear']], () => R().tone, (v) => set({ tone: v })),
+        slider('Colour', 0, 2, 0.01, () => R().saturation, (v) => set({ saturation: v }), (v) => v.toFixed(2)),
+        slider('Denoise', 0, 1, 0.01, () => R().denoise, (v) => set({ denoise: v }), (v) => (v ? v.toFixed(2) : 'off')),
       ),
     });
 
@@ -1010,6 +1130,7 @@ export class App {
         h('button', { title: 'Move frame earlier', disabled: f === 0 ? '' : null, onclick: () => doc.moveFrame(f, f - 1) }, '◂ Move'),
         h('button', { title: 'Move frame later', disabled: f >= n - 1 ? '' : null, onclick: () => doc.moveFrame(f, f + 1) }, 'Move ▸'),
         h('label', { class: 'chk', title: 'Show the previous frame faintly' }, (() => { const c = h('input', { type: 'checkbox' }) as HTMLInputElement; c.checked = this.onion; c.onchange = () => { this.onion = c.checked; this.updateOnion(); }; return c; })(), 'Onion'),
+        h('label', { class: 'chk', title: 'In object mode, moving objects changes only this frame and the ones after it' }, (() => { const c = h('input', { type: 'checkbox' }) as HTMLInputElement; c.checked = this.ed.animMove; c.onchange = () => { this.ed.animMove = c.checked; }; return c; })(), 'Key moves'),
       ),
     );
     this.updateOnion();
@@ -1385,6 +1506,8 @@ export class App {
       { label: 'Quick export .vox…', action: () => this.exportVox() },
       { label: 'Import image as voxels…', action: () => this.importImage() },
       { label: 'Generate…', shortcut: this.keymap.label('generate'), action: () => this.generateDialog() },
+      { label: 'Shader script…', shortcut: this.keymap.label('shader'), action: () => this.shaderDialog() },
+      { label: 'Save image of the view…', shortcut: this.keymap.label('snap'), action: () => this.snapView() },
       'sep',
       { label: 'Import palette…', action: () => this.importPaletteDialog() },
       { label: 'Export palette…', action: () => this.exportPaletteDialog() },
@@ -1410,6 +1533,7 @@ export class App {
       { label: 'Delete selection', shortcut: 'Del', enabled: hasSel, action: () => this.ed.deleteSelection() },
       { label: 'Paint selection', enabled: hasSel, action: () => this.ed.paintSelection() },
       'sep',
+      { label: 'Resize…', action: () => this.resizeDialog() },
       { label: 'Clear model…', action: () => this.clearModel() },
     ];
   }
@@ -1446,6 +1570,11 @@ export class App {
       { label: 'Reset panel layout', action: () => this.dock.reset() },
       { label: 'See-through glass', checked: () => this.settings.seeThroughGlass, action: () => { this.settings.seeThroughGlass = !this.settings.seeThroughGlass; this.saveSettings(); } },
       { label: 'Show grid', shortcut: this.keymap.label('grid'), checked: () => this.settings.showGrid, action: () => this.toggleGrid() },
+      { label: 'Voxel edges', shortcut: this.keymap.label('edges'), checked: () => this.settings.edges, action: () => this.runAction('edges') },
+      { label: 'Wireframe', shortcut: this.keymap.label('wire'), checked: () => this.settings.wire, action: () => this.runAction('wire') },
+      { label: 'Shadows', shortcut: this.keymap.label('shadows'), checked: () => this.settings.shadows, action: () => this.runAction('shadows') },
+      { label: 'Size box', shortcut: this.keymap.label('boundsBox'), checked: () => this.settings.showBounds, action: () => this.runAction('boundsBox') },
+      { label: 'Command line…', shortcut: this.keymap.label('console'), action: () => this.consoleDialog() },
       { label: 'Full screen', shortcut: this.keymap.label('fullscreen'), action: () => this.api.toggleFullscreen() },
     ];
   }
@@ -1464,6 +1593,7 @@ export class App {
       { label: `Replace this colour with #${this.ed.color} in the model`, enabled: () => i !== this.ed.color, action: () => this.replaceColor(i, this.ed.color) },
       { label: 'Lock colour (no painting over or erasing it)', checked: () => this.ed.lockedColors.has(i), action: () => this.ed.toggleColorLock(i) },
       { label: 'Unlock all colours', enabled: () => this.ed.lockedColors.size > 0, action: () => { this.ed.lockedColors.clear(); this.ed.onChange(); } },
+      { label: `Gradient from #${this.ed.color} to here`, enabled: () => Math.abs(i - this.ed.color) > 1 && i > 0, action: () => this.paletteGradient(this.ed.color, i) },
       'sep',
       { label: 'Copy hex', action: () => navigator.clipboard.writeText(toHex(this.doc.palette.get(i))) },
       { label: 'Paste hex', action: async () => {
@@ -2107,9 +2237,10 @@ export class App {
   }
 
   private async exportDialog() {
-    type Fmt = 'vox' | 'glb' | 'obj' | 'ply' | 'png' | 'qb' | 'xraw' | 'schematic' | 'slices' | 'smooth' | 'sprite' | 'turntable' | 'anim';
+    type Fmt = 'vox' | 'glb' | 'obj' | 'ply' | 'png' | 'qb' | 'xraw' | 'schematic' | 'slices' | 'smooth' | 'sprite' | 'turntable' | 'anim' | 'cubes' | 'points' | 'img2d' | 'isopx';
     const saved = JSON.parse(localStorage.getItem('exportOpts') || '{}');
-    const opts: MeshExportOptions & { fmt: Fmt; img: number; frames: number; smooth: number } = { ...DEFAULT_EXPORT, fmt: 'glb', img: 512, frames: 36, smooth: 2, ...saved };
+    type Extra = { fmt: Fmt; img: number; frames: number; smooth: number; margin: number; px: number; view: 'front' | 'top' | 'side'; outline: boolean; shadow: boolean; turn: number };
+    const opts: MeshExportOptions & Extra = { ...DEFAULT_EXPORT, fmt: 'glb', img: 512, frames: 36, smooth: 2, margin: 0.1, px: 2, view: 'front', outline: true, shadow: true, turn: 0, ...saved };
     const res = await modal<typeof opts>('Export', (close) => {
       const fmt = h('select', { autofocus: true },
         h('option', { value: 'glb' }, 'glTF binary (.glb) — Unity, Unreal, Godot, Blender, web'),
@@ -2125,6 +2256,10 @@ export class App {
         h('option', { value: 'sprite' }, 'Isometric sprite, transparent (.png)'),
         h('option', { value: 'turntable' }, 'Turntable: image sequence going round (.png files)'),
         h('option', { value: 'anim' }, 'Animation: one image per frame (.png files)'),
+        h('option', { value: 'isopx' }, 'Isometric pixel art (.png)'),
+        h('option', { value: 'img2d' }, 'Flat 2D image, one block per voxel (.png)'),
+        h('option', { value: 'cubes' }, 'Separate cubes (.obj, a gap between voxels)'),
+        h('option', { value: 'points' }, 'Point cloud (.ply, one point per voxel)'),
       );
       fmt.value = opts.fmt;
       const scale = h('input', { type: 'number', step: 'any', min: 0.0001, value: String(opts.scale) });
@@ -2139,6 +2274,21 @@ export class App {
       const smoothN = h('input', { type: 'number', min: 0, max: 10, value: String(opts.smooth) }) as HTMLInputElement;
       const imgOpts = h('div', null, h('label', { class: 'field' }, 'Image size (px)', img), h('label', { class: 'field frames-field' }, 'Frames', frames));
       const smoothOpts = h('div', null, h('label', { class: 'field' }, 'Smoothing passes', smoothN));
+      const margin = h('input', { type: 'number', min: 0, max: 0.9, step: 0.05, value: String(opts.margin) }) as HTMLInputElement;
+      const marginOpts = h('div', null, h('label', { class: 'field' }, 'Gap between cubes (0–0.9)', margin));
+      const px = h('input', { type: 'number', min: 1, max: 32, value: String(opts.px) }) as HTMLInputElement;
+      const pview = h('select', null, h('option', { value: 'front' }, 'Front'), h('option', { value: 'top' }, 'Top'), h('option', { value: 'side' }, 'Side')) as HTMLSelectElement;
+      pview.value = opts.view;
+      const turn = h('select', null, ...[0, 1, 2, 3].map((t) => h('option', { value: String(t) }, `${t * 90}°`))) as HTMLSelectElement;
+      turn.value = String(opts.turn);
+      const outline = h('input', { type: 'checkbox' }) as HTMLInputElement; outline.checked = opts.outline;
+      const shadow = h('input', { type: 'checkbox' }) as HTMLInputElement; shadow.checked = opts.shadow;
+      const pixOpts = h('div', null,
+        h('label', { class: 'field' }, 'Pixels per voxel', px),
+        h('label', { class: 'field view-field' }, 'View', pview),
+        h('label', { class: 'field turn-field' }, 'Turn', turn),
+        h('label', { class: 'chk' }, outline, 'Outline'),
+        h('label', { class: 'chk shadow-field' }, shadow, 'Shadow'));
       const meshOpts = h('div', { class: 'mesh-opts' },
         h('label', { class: 'field' }, 'Size of one voxel', scale),
         h('label', { class: 'field' }, 'Pivot', pivot),
@@ -2148,9 +2298,14 @@ export class App {
       );
       const sync = () => {
         const f = fmt.value;
-        meshOpts.style.display = ['glb', 'obj', 'ply', 'smooth'].includes(f) ? '' : 'none';
+        meshOpts.style.display = ['glb', 'obj', 'ply', 'smooth', 'cubes', 'points'].includes(f) ? '' : 'none';
+        marginOpts.style.display = f === 'cubes' ? '' : 'none';
+        pixOpts.style.display = f === 'img2d' || f === 'isopx' ? '' : 'none';
+        (pixOpts.querySelector('.view-field') as HTMLElement).style.display = f === 'img2d' ? '' : 'none';
+        (pixOpts.querySelector('.shadow-field') as HTMLElement).style.display = f === 'img2d' ? '' : 'none';
+        (pixOpts.querySelector('.turn-field') as HTMLElement).style.display = f === 'isopx' ? '' : 'none';
         (meshOpts.querySelector('.note') as HTMLElement).style.display = f === 'smooth' ? 'none' : '';
-        (pivot.closest('.field') as HTMLElement).style.display = f === 'smooth' ? 'none' : '';
+        (pivot.closest('.field') as HTMLElement).style.display = f === 'smooth' || f === 'cubes' || f === 'points' ? 'none' : '';
         imgOpts.style.display = ['sprite', 'turntable', 'anim'].includes(f) ? '' : 'none';
         (imgOpts.querySelector('.frames-field') as HTMLElement).style.display = f === 'turntable' ? '' : 'none';
         smoothOpts.style.display = f === 'smooth' ? '' : 'none';
@@ -2160,13 +2315,15 @@ export class App {
       sync();
       return h('div', { class: 'modal-body' },
         h('label', { class: 'field' }, 'Format', fmt),
-        meshOpts, imgOpts, smoothOpts,
+        meshOpts, imgOpts, smoothOpts, marginOpts, pixOpts,
         h('div', { class: 'modal-foot' },
           h('button', { onclick: () => close(null) }, 'Cancel'),
           h('button', { class: 'primary', onclick: () => close({
             fmt: fmt.value as Fmt, scale: Math.max(0.0001, +scale.value || 1),
             pivot: pivot.value as MeshExportOptions['pivot'], up: up.value as MeshExportOptions['up'], colors: colors.value as MeshExportOptions['colors'],
             img: Math.max(16, Math.min(4096, +img.value || 512)), frames: Math.max(2, Math.min(360, +frames.value || 36)), smooth: Math.max(0, Math.min(10, +smoothN.value || 0)),
+            margin: Math.max(0, Math.min(0.9, +margin.value || 0)), px: Math.max(1, Math.min(32, Math.round(+px.value || 1))), view: pview.value as Extra['view'],
+            outline: outline.checked, shadow: shadow.checked, turn: +turn.value || 0,
           }) }, 'Export…'),
         ),
       );
@@ -2175,10 +2332,11 @@ export class App {
     localStorage.setItem('exportOpts', JSON.stringify(res));
     if (res.fmt === 'vox') return this.exportVox();
     const stem = this.docName().replace(/\.[^.]+$/, '');
-    const ext: Record<string, string> = { slices: 'png', smooth: 'obj', sprite: 'png', turntable: 'png', anim: 'png' };
+    const ext: Record<string, string> = { slices: 'png', smooth: 'obj', sprite: 'png', turntable: 'png', anim: 'png', cubes: 'obj', points: 'ply', img2d: 'png', isopx: 'png' };
     const e = ext[res.fmt] ?? res.fmt;
     const names: Record<string, string> = { glb: 'glTF binary', obj: 'Wavefront OBJ', ply: 'PLY', png: 'PNG image', qb: 'Qubicle', xraw: 'XRAW', schematic: 'Schematic' };
-    const p = await this.api.saveDialog(`${stem}${res.fmt === 'slices' ? '_slices' : res.fmt === 'smooth' ? '_smooth' : ''}.${e}`, [{ name: names[e] ?? e.toUpperCase(), extensions: [e] }], 'Export');
+    const suffix: Record<string, string> = { slices: '_slices', smooth: '_smooth', cubes: '_cubes', points: '_points', img2d: '_2d', isopx: '_iso' };
+    const p = await this.api.saveDialog(`${stem}${suffix[res.fmt] ?? ''}.${e}`, [{ name: names[e] ?? e.toUpperCase(), extensions: [e] }], 'Export');
     if (!p) return;
     try {
       if (res.fmt === 'qb') {
@@ -2189,6 +2347,15 @@ export class App {
         await this.api.writeFile(p, await writeSchematic(this.doc.merged(), this.doc.palette));
       } else if (res.fmt === 'slices') {
         await this.api.writeFile(p, await slicesPNG(this.doc.merged(), this.doc.palette));
+      } else if (res.fmt === 'cubes') {
+        const info = await this.api.pathInfo(p);
+        await this.api.writeSiblings(p, cubesOBJ(this.doc.merged(), this.doc.palette, { scale: res.scale, up: res.up, margin: res.margin, stem: info.stem }));
+      } else if (res.fmt === 'points') {
+        await this.api.writeFile(p, pointsPLY(this.doc.merged(), this.doc.palette, { scale: res.scale, up: res.up }));
+      } else if (res.fmt === 'img2d') {
+        await this.api.writeFile(p, await image2D(this.doc.merged(), this.doc.palette, { px: res.px, view: res.view, outline: res.outline, shadow: res.shadow }));
+      } else if (res.fmt === 'isopx') {
+        await this.api.writeFile(p, await isoPixel(this.doc.merged(), this.doc.palette, { size: res.px, outline: res.outline, turn: res.turn }));
       } else if (res.fmt === 'smooth') {
         await this.api.writeFile(p, smoothOBJ(this.doc.merged(), this.doc.palette, { scale: res.scale, up: res.up, smooth: res.smooth }));
       } else if (res.fmt === 'sprite' || res.fmt === 'turntable' || res.fmt === 'anim') {
@@ -2390,6 +2557,11 @@ export class App {
     this.vp.cam.preset = this.settings.mousePreset;
     this.vp.cam.invertY = this.settings.invertY;
     this.vp.showGrid = this.settings.showGrid;
+    this.vp.showBounds = this.settings.showBounds;
+    this.vp.updateBounds();
+    if (this.vp.edges !== this.settings.edges) this.vp.setEdges(this.settings.edges);
+    if (this.vp.wire !== this.settings.wire) this.vp.setWire(this.settings.wire);
+    if (this.vp.shadows !== this.settings.shadows) this.vp.setShadows(this.settings.shadows);
     this.el.gridBtn?.classList.toggle('on', this.settings.showGrid);
     this.el.perspBtn?.classList.toggle('on', !this.vp.cam.orthographic);
     this.api.setZoom(this.settings.uiScale);
@@ -2465,6 +2637,237 @@ export class App {
     });
   }
 
+  objClip: { items: ReturnType<VoxDocument['copyObjects']>; ref: boolean } | null = null;
+  mtlClip: Material | null = null;
+
+  /** Palette swatches between a and b become a smooth blend of the two. */
+  private paletteGradient(a: number, b: number) {
+    const lo = Math.min(a, b), hi = Math.max(a, b);
+    const colors = this.doc.palette.colors.slice();
+    const ca = colors[lo], cb = colors[hi];
+    for (let k = lo + 1; k < hi; k++) {
+      const t = (k - lo) / (hi - lo);
+      const ch = (sh: number) => Math.round(((ca >> sh) & 255) * (1 - t) + ((cb >> sh) & 255) * t);
+      colors[k] = (ch(16) << 16) | (ch(8) << 8) | ch(0);
+    }
+    this.doc.replacePalette(colors, 'Palette gradient');
+  }
+
+  /** Scale the selection (or the active object) to any size. */
+  private async resizeDialog() {
+    const { vox, sel } = this.targetVoxels();
+    if (!vox.length) { toast('Nothing to resize'); return; }
+    const { min, max } = this.boxOf(vox.map(([p]) => p));
+    const size = [0, 1, 2].map((a) => max[a] - min[a] + 1);
+    const res = await modal<number[]>('Resize', (close) => {
+      const inp = size.map((v) => h('input', { type: 'number', min: 1, max: 2048, value: String(v) }) as HTMLInputElement);
+      const keep = h('input', { type: 'checkbox', checked: true }) as HTMLInputElement;
+      const pct = h('input', { type: 'number', min: 1, max: 1000, value: '100' }) as HTMLInputElement;
+      pct.addEventListener('input', () => { const k = (+pct.value || 100) / 100; inp.forEach((e, a) => (e.value = String(Math.max(1, Math.round(size[a] * k))))); });
+      inp.forEach((e, a) => e.addEventListener('input', () => {
+        if (!keep.checked) return;
+        const k = (+e.value || 1) / size[a];
+        inp.forEach((o, b) => { if (b !== a) o.value = String(Math.max(1, Math.round(size[b] * k))); });
+        pct.value = String(Math.round(k * 100));
+      }));
+      return h('div', { class: 'modal-body' },
+        h('p', { class: 'note' }, `Now ${size.join(' × ')}${sel ? ' (selection)' : ''}`),
+        h('div', { class: 'xyz' }, ...['Width', 'Height', 'Depth'].map((l, a) => h('label', { class: 'field' }, l, inp[a]))),
+        h('label', { class: 'field' }, 'Percent', pct),
+        h('label', { class: 'chk' }, keep, 'Keep proportions'),
+        h('div', { class: 'modal-foot' },
+          h('button', { onclick: () => close(null) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => close(inp.map((e) => Math.max(1, Math.min(2048, Math.round(+e.value || 1))))) }, 'Resize')));
+    });
+    if (!res) return;
+    if (res[0] * res[1] * res[2] > 64_000_000) { toast('Too big'); return; }
+    const src = new Map<string, number>();
+    for (const [p, v] of vox) src.set(p.join(','), v);
+    const to: [Vec3, number][] = [];
+    for (let z = 0; z < res[2]; z++) for (let y = 0; y < res[1]; y++) for (let x = 0; x < res[0]; x++) {
+      const sx = min[0] + Math.floor(((x + 0.5) * size[0]) / res[0]), sy = min[1] + Math.floor(((y + 0.5) * size[1]) / res[1]), sz = min[2] + Math.floor(((z + 0.5) * size[2]) / res[2]);
+      const v = src.get(`${sx},${sy},${sz}`);
+      if (v) to.push([[min[0] + x, min[1] + y, min[2] + z], v]);
+    }
+    // keep it centred and on the same floor
+    const sh: Vec3 = [Math.floor((size[0] - res[0]) / 2), 0, Math.floor((size[2] - res[2]) / 2)];
+    for (const t of to) t[0] = [t[0][0] + sh[0], t[0][1], t[0][2] + sh[2]];
+    this.rewrite(`Resize to ${res.join('×')}`, vox.map(([p]) => p), to, sel);
+    if (!sel) this.frame();
+  }
+
+  /** Folder for the user's own shader scripts. */
+  private async shadersDir() {
+    const pd = await this.api.palettesDir();
+    const d = pd.replace(/palettes[\\/]*$/i, 'shaders');
+    if (!(await this.api.exists(d))) await this.api.mkdir(d).catch(() => {});
+    return d;
+  }
+  private async loadShaders(): Promise<ShaderDef[]> {
+    const out: ShaderDef[] = [...BUILTIN_SHADERS];
+    const dirs = [await this.shadersDir(), await this.magicaDir('shader')].filter(Boolean) as string[];
+    for (const d of dirs) {
+      for (const f of await this.api.listFiles(d, ['txt', 'xs', 'glsl'])) {
+        try {
+          const r = await this.api.readFile(f);
+          const name = r.name.replace(/\.[^.]+$/, '');
+          if (out.some((o) => o.name === name)) continue;
+          out.push(parseShader(name, new TextDecoder().decode(r.data), f));
+        } catch { /* skip */ }
+      }
+    }
+    return out;
+  }
+
+  /** Box a shader works in: the selection, the object, the fixed size, or 32³ at the origin. */
+  private shaderBox(): { min: Vec3; size: Vec3 } {
+    const sel = this.doc.selectedCoords();
+    if (sel.length) { const b = this.boxOf(sel); return { min: b.min, size: [0, 1, 2].map((a) => b.max[a] - b.min[a] + 1) as Vec3 }; }
+    const mb = this.doc.bounds.mode === 'manual' ? this.doc.bounds.box() : null;
+    const b = mb ?? this.doc.grid.bounds();
+    if (b) return { min: [...b.min] as Vec3, size: [0, 1, 2].map((a) => b.max[a] - b.min[a] + 1) as Vec3 };
+    return { min: [-16, 0, -16], size: [32, 32, 32] };
+  }
+
+  async shaderDialog() {
+    const list = await this.loadShaders();
+    const saved = JSON.parse(localStorage.getItem('shaderOpts') || '{}') as { name?: string; v?: Record<string, Record<string, number>>; colors?: string };
+    const box = this.shaderBox();
+    const res = await modal<{ def: ShaderDef; v: Record<string, number>; size: Vec3; colors: number[] }>('Shader script', (close) => {
+      const sel = h('select', { autofocus: true }, ...list.map((d, i) => h('option', { value: String(i) }, d.path ? d.name : `${d.name} (built in)`))) as HTMLSelectElement;
+      const si = list.findIndex((d) => d.name === saved.name);
+      sel.value = String(si >= 0 ? si : 0);
+      const args = h('div', { class: 'gen-fields' });
+      let inputs: Record<string, HTMLInputElement> = {};
+      const build = () => {
+        const d = list[+sel.value];
+        inputs = {};
+        args.replaceChildren(...d.args.map((a) => {
+          const inp = h('input', { type: 'number', min: a.min, max: a.max, step: a.step, value: String(saved.v?.[d.name]?.[a.v] ?? a.value) }) as HTMLInputElement;
+          inputs[a.v] = inp;
+          return h('label', { class: 'field' }, a.name, inp);
+        }));
+        if (!d.args.length) args.append(h('p', { class: 'note' }, 'No settings.'));
+      };
+      sel.addEventListener('change', build);
+      build();
+      const sz = box.size.map((v) => h('input', { type: 'number', min: 1, max: 512, value: String(v) }) as HTMLInputElement);
+      const cols = h('input', { type: 'text', value: saved.colors && saved.colors.trim() ? saved.colors : String(this.ed.color), title: 'Palette numbers the script may use (color_sel), space separated' }) as HTMLInputElement;
+      const loadBtn = h('button', { onclick: async () => {
+        const f = await this.api.openFile([{ name: 'Shader script', extensions: ['txt', 'xs', 'glsl'] }], 'Shader script', await this.magicaDir('shader'));
+        if (!f) return;
+        list.push(parseShader(f.name.replace(/\.[^.]+$/, ''), new TextDecoder().decode(f.data), f.path));
+        sel.append(h('option', { value: String(list.length - 1) }, list[list.length - 1].name));
+        sel.value = String(list.length - 1);
+        build();
+      } }, 'Load…');
+      const folderBtn = h('button', { title: 'Put your own scripts here', onclick: async () => this.api.openFolder(await this.shadersDir()) }, 'Folder');
+      return h('div', { class: 'modal-body' },
+        h('label', { class: 'field' }, 'Script', sel), args,
+        h('div', { class: 'xyz' }, ...['Width', 'Height', 'Depth'].map((l, a) => h('label', { class: 'field' }, l, sz[a]))),
+        h('label', { class: 'field' }, 'Colours', cols),
+        h('p', { class: 'note' }, this.doc.selection.size ? 'Works inside the selection.' : `Works on "${this.doc.activeObject.name || 'Model'}".`),
+        h('div', { class: 'modal-foot' },
+          loadBtn, folderBtn, h('span', { style: { flex: '1' } }),
+          h('button', { onclick: () => close(null) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => close({
+            def: list[+sel.value],
+            v: Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, +i.value || 0])),
+            size: sz.map((e) => Math.max(1, Math.min(512, Math.round(+e.value || 1)))) as Vec3,
+            colors: cols.value.split(/[\s,]+/).map(Number).filter((n) => n > 0 && n < 256),
+          }) }, 'Run')));
+    }, true);
+    if (!res) return;
+    localStorage.setItem('shaderOpts', JSON.stringify({ name: res.def.name, v: { ...(saved.v ?? {}), [res.def.name]: res.v }, colors: res.colors.join(' ') }));
+    if (res.size.join() !== box.size.join()) {
+      // a new size grows from the floor centre of the old box
+      box.min = [box.min[0] + Math.floor((box.size[0] - res.size[0]) / 2), box.min[1], box.min[2] + Math.floor((box.size[2] - res.size[2]) / 2)];
+      box.size = res.size;
+    }
+    this.applyShader(res.def, res.v, box, res.colors);
+  }
+
+  /** Run a shader over a box of the active object as one undo step. */
+  applyShader(def: ShaderDef, v: Record<string, number>, box: { min: Vec3; size: Vec3 }, colors: number[]) {
+    const doc = this.doc, g = doc.grid;
+    const [W, H, D] = box.size, m = box.min;
+    // script space is z up: (x, depth, height)
+    const toOurs = (x: number, y: number, z: number): Vec3 => [m[0] + x, m[1] + z, m[2] + (D - 1 - y)];
+    let out: Uint8Array;
+    try {
+      out = runShader(def, v, [W, D, H], (x, y, z) => { const p = toOurs(x, y, z); return g.get(p[0], p[1], p[2]); },
+        { color: this.ed.color, sels: colors.length ? colors : [this.ed.color], palette: (i) => doc.palette.get(i) });
+    } catch (err) {
+      this.error(`Shader "${def.name}" failed`, err);
+      return;
+    }
+    const selOnly = doc.selection.size > 0;
+    const locked = this.ed.lockedColors;
+    doc.begin(`Shader ${def.name}`);
+    let n = 0;
+    for (let z = 0; z < H; z++) for (let y = 0; y < D; y++) for (let x = 0; x < W; x++) {
+      const p = toOurs(x, y, z);
+      const nv = out[x + W * (y + D * z)];
+      const cur = g.get(p[0], p[1], p[2]);
+      if (nv === cur) continue;
+      if (selOnly && !doc.selection.has(p.join(','))) continue;
+      if (locked.has(cur)) continue;
+      doc.set(p[0], p[1], p[2], nv, true);
+      n++;
+    }
+    doc.end();
+    toast(n ? `${def.name}: ${n.toLocaleString()} voxels changed` : `${def.name}: nothing changed`);
+  }
+
+  /** Type a command: any action name, "xs <script> [args…]", or "set <render setting> <value>". */
+  private async consoleDialog() {
+    const hist = JSON.parse(localStorage.getItem('consoleHist') || '[]') as string[];
+    const cmd = await modal<string>('Command', (close) => {
+      const inp = h('input', { type: 'text', autofocus: true, placeholder: 'e.g. xs ball · set fog 0.3 · objectMode', list: 'cmd-hist' }) as HTMLInputElement;
+      const dl = h('datalist', { id: 'cmd-hist' }, ...[...new Set([...hist, ...KEY_ACTIONS.map((a) => a.id)])].map((c) => h('option', { value: c })));
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') close(inp.value.trim()); });
+      return h('div', { class: 'modal-body' }, inp, dl,
+        h('p', { class: 'note' }, 'Action names from the shortcut list · xs <script> <arg values…> · set <render setting> <value>'));
+    });
+    if (!cmd) return;
+    localStorage.setItem('consoleHist', JSON.stringify([cmd, ...hist.filter((x) => x !== cmd)].slice(0, 30)));
+    const [w, ...rest] = cmd.split(/\s+/);
+    if (w === 'xs') {
+      const list = await this.loadShaders();
+      const d = list.find((x) => x.name.toLowerCase() === (rest[0] ?? '').toLowerCase());
+      if (!d) { toast(`No script "${rest[0] ?? ''}"`); return; }
+      const v: Record<string, number> = {};
+      d.args.forEach((a, i) => { v[a.v] = rest[i + 1] !== undefined ? +rest[i + 1] : a.value; });
+      this.applyShader(d, v, this.shaderBox(), [this.ed.color]);
+      return;
+    }
+    if (w === 'set' && rest.length >= 2) {
+      const r = this.doc.render as unknown as Record<string, unknown>;
+      if (!(rest[0] in r)) { toast(`Unknown setting "${rest[0]}"`); return; }
+      const cur = r[rest[0]];
+      const val = typeof cur === 'number' ? +rest[1] : typeof cur === 'boolean' ? rest[1] === '1' || rest[1] === 'true' : rest.slice(1).join(' ');
+      this.doc.setRender({ [rest[0]]: val } as Partial<RenderSettings>);
+      this.renderRenderPanels();
+      return;
+    }
+    const act = KEY_ACTIONS.find((a) => a.id.toLowerCase() === w.toLowerCase() || a.label.toLowerCase() === cmd.toLowerCase());
+    if (act) { this.runAction(act.id); return; }
+    toast(`Unknown command "${cmd}"`);
+  }
+
+  /** Save the editor view (or the render) as an image. */
+  private async snapView() {
+    const stem = this.docName().replace(/\.[^.]+$/, '');
+    if (this.mode === 'render') { this.saveRender(); return; }
+    const p = await this.api.saveDialog(`${stem}-view.png`, [{ name: 'PNG image', extensions: ['png'] }], 'Save image');
+    if (!p) return;
+    this.vp.setHelpersVisible(false);
+    const url = this.vp.screenshot();
+    this.vp.setHelpersVisible(true);
+    await this.api.writeFile(p, Uint8Array.from(atob(url.split(',')[1]), (c) => c.charCodeAt(0)));
+    toast('Saved');
+  }
+
   runAction(id: string) {
     const ed = this.ed, cam = this.vp.cam;
     const ui = (d: number) => { this.settings.uiScale = Math.min(2, Math.max(0.75, +(this.settings.uiScale + d).toFixed(3))); this.saveSettings(); };
@@ -2496,6 +2899,48 @@ export class App {
       frameNext: () => this.doc.setFrame((this.doc.frame + 1) % this.doc.frameCount),
       frameAdd: () => this.doc.addFrame(), play: () => this.togglePlay(),
     };
+    const view = (k: 'edges' | 'wire' | 'shadows' | 'showBounds') => { this.settings[k] = !this.settings[k]; this.saveSettings(); this.applySettings(); };
+    const rot = (axis: number, dir: 1 | -1) => this.doc.rotateObjects(ed.pickedIds(), axis, dir);
+    Object.assign(acts, {
+      shader: () => this.shaderDialog(),
+      objRotCW: () => rot(1, 1), objRotCCW: () => rot(1, -1), objRotXm: () => rot(0, -1), objRotXp: () => rot(0, 1), objRotZm: () => rot(2, -1), objRotZp: () => rot(2, 1),
+      objHide: () => {
+        const ids = ed.pickedIds();
+        const anyShown = this.doc.objects.some((o) => ids.includes(o.id) && o.visible);
+        this.doc.objects.forEach((o, i) => { if (ids.includes(o.id)) this.doc.setVisible(i, !anyShown); });
+      },
+      objCopyRef: () => { this.objClip = { items: this.doc.copyObjects(ed.pickedIds()), ref: true }; toast('Copied as linked copies'); },
+      objUnlink: () => { for (const id of ed.pickedIds()) { const i = this.doc.objects.findIndex((o) => o.id === id); if (this.doc.objects[i]?.instanceOf !== undefined) this.doc.unlinkObject(i); } },
+      resize: () => this.resizeDialog(),
+      fromCenter: () => { ed.fromCenter = !ed.fromCenter; ed.onChange(); },
+      animMove: () => { ed.animMove = !ed.animMove; this.renderAnim(); toast(ed.animMove ? 'Moves change this frame onward' : 'Moves change every frame'); },
+      mtlCopy: () => { this.mtlClip = { ...this.doc.materials[ed.color] }; toast('Material copied'); },
+      mtlPaste: () => { if (!this.mtlClip) return; this.doc.setMaterial(ed.color, { ...this.mtlClip }); this.doc.sealMaterialEdit(); },
+      mtlReset: () => { if (this.mode !== 'render') return; this.doc.setMaterial(ed.color, { ...DEFAULT_MATERIAL }); this.doc.sealMaterialEdit(); },
+      snap: () => this.snapView(),
+      edges: () => view('edges'), wire: () => view('wire'), shadows: () => view('shadows'), boundsBox: () => view('showBounds'),
+      console: () => this.consoleDialog(),
+    });
+    // object mode: clipboard and selection work on whole objects
+    if (ed.tool === 'object' && this.mode === 'model') {
+      const doc = this.doc;
+      const pick = (ids: number[]) => { ed.objSelection = new Set(ids); doc.emit('objects'); ed.onChange(); };
+      const obj: Record<string, () => void> = {
+        copy: () => { this.objClip = { items: doc.copyObjects(ed.pickedIds()), ref: false }; toast(`Copied ${this.objClip.items.length} object${this.objClip.items.length > 1 ? 's' : ''}`); },
+        cut: () => { const ids = ed.pickedIds(); this.objClip = { items: doc.copyObjects(ids), ref: false }; doc.deleteObjects(ids); pick([]); },
+        paste: () => { if (!this.objClip) return; pick(doc.pasteObjects(this.objClip.items, this.objClip.ref).map((o) => o.id)); },
+        pasteInPlace: () => { if (!this.objClip) return; pick(doc.pasteObjects(this.objClip.items, this.objClip.ref).map((o) => o.id)); },
+        selectAll: () => pick(doc.objects.filter((o) => doc.isShown(o) && !doc.isLocked(o)).map((o) => o.id)),
+        selectNone: () => pick([]),
+        selectInvert: () => pick(doc.objects.filter((o) => doc.isShown(o) && !ed.objSelection.has(o.id)).map((o) => o.id)),
+        clear: () => { doc.deleteObjects(ed.pickedIds()); pick([]); },
+      };
+      if (obj[id]) { obj[id](); return; }
+    }
+    if (this.mode === 'render') {
+      if (id === 'copy') { acts.mtlCopy(); return; }
+      if (id === 'paste') { acts.mtlPaste(); return; }
+    }
     const cm = /^cam(Load|Save)(\d)$/.exec(id);
     if (cm) { if (cm[1] === 'Save') this.saveCamera(+cm[2]); else this.loadCamera(+cm[2]); return; }
     acts[id]?.();

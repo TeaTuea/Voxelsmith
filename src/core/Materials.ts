@@ -1,5 +1,5 @@
 /** Per-palette-colour render material and the scene's render settings. */
-export type MatType = 'diffuse' | 'metal' | 'glass' | 'emit';
+export type MatType = 'diffuse' | 'metal' | 'glass' | 'emit' | 'plastic' | 'cloud';
 
 export interface Material {
   type: MatType;
@@ -9,16 +9,24 @@ export interface Material {
   ior: number;
   /** light strength (emit) */
   emit: number;
+  /** shininess of plastic / reflection strength (0..1) */
+  spec: number;
+  /** how much a metal is metal vs plain paint (0..1) */
+  metal: number;
+  /** how see-through glass is (0..1) */
+  trans: number;
+  /** thickness of cloud / smoke (0..1) */
+  density: number;
 }
 
-export const DEFAULT_MATERIAL: Material = { type: 'diffuse', rough: 0.2, ior: 1.5, emit: 2 };
+export const DEFAULT_MATERIAL: Material = { type: 'diffuse', rough: 0.2, ior: 1.5, emit: 2, spec: 0.5, metal: 1, trans: 1, density: 0.3 };
 
 export function defaultMaterials(): Material[] {
   return Array.from({ length: 256 }, () => ({ ...DEFAULT_MATERIAL }));
 }
 
 export function sameMaterial(a: Material, b: Material) {
-  return a.type === b.type && a.rough === b.rough && a.ior === b.ior && a.emit === b.emit;
+  return a.type === b.type && a.rough === b.rough && a.ior === b.ior && a.emit === b.emit && a.spec === b.spec && a.metal === b.metal && a.trans === b.trans && a.density === b.density;
 }
 
 export interface RenderSettings {
@@ -43,6 +51,25 @@ export interface RenderSettings {
   maxSamples: number;
   /** fraction of screen resolution used while previewing */
   previewScale: number;
+  /** field of view in degrees (0 = same as the editor view) */
+  fov: number;
+  /** depth of field: lens size (0 = off) and focus distance (0 = the orbit centre) */
+  aperture: number;
+  focus: number;
+  bloom: number;
+  bloomThreshold: number;
+  bloomRadius: number;
+  fog: number;
+  fogColor: number;
+  tone: 'aces' | 'filmic' | 'linear';
+  saturation: number;
+  /** sky: two-colour gradient, sun-driven atmosphere, or an HDR image */
+  env: 'gradient' | 'atmosphere' | 'hdri';
+  envPath: string;
+  envRotation: number;
+  envIntensity: number;
+  groundGrid: boolean;
+  denoise: number;
 }
 
 export const DEFAULT_RENDER: RenderSettings = {
@@ -64,4 +91,20 @@ export const DEFAULT_RENDER: RenderSettings = {
   height: 0,
   maxSamples: 2048,
   previewScale: 0.75,
+  fov: 0,
+  aperture: 0,
+  focus: 0,
+  bloom: 0,
+  bloomThreshold: 1,
+  bloomRadius: 8,
+  fog: 0,
+  fogColor: 0xc8d0dc,
+  tone: 'aces',
+  saturation: 1,
+  env: 'gradient',
+  envPath: '',
+  envRotation: 0,
+  envIntensity: 1,
+  groundGrid: false,
+  denoise: 0,
 };

@@ -4,7 +4,9 @@ type Filter = { name: string; extensions: string[] };
 export interface OpenedFile { path: string; name: string; data: Uint8Array }
 
 const api = {
-  openFile: (filters: Filter[], title?: string): Promise<OpenedFile | null> => ipcRenderer.invoke('dialog:open', filters, title),
+  openFile: (filters: Filter[], title?: string, defaultPath?: string): Promise<OpenedFile | null> => ipcRenderer.invoke('dialog:open', filters, title, defaultPath),
+  listFiles: (dir: string, exts: string[]): Promise<string[]> => ipcRenderer.invoke('fs:list', dir, exts),
+  magicaDir: (sub: string): Promise<string | null> => ipcRenderer.invoke('magica:dir', sub),
   saveDialog: (defaultName: string, filters: Filter[], title?: string): Promise<string | null> =>
     ipcRenderer.invoke('dialog:save', defaultName, filters, title),
   message: (opts: { type?: string; title?: string; message: string; detail?: string; buttons: string[]; defaultId?: number; cancelId?: number }): Promise<number> =>

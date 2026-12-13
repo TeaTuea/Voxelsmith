@@ -64,6 +64,11 @@ export class Viewport {
   groundY = 0;
   onCameraChange: () => void = () => {};
   showGrid = true;
+  showBounds = true;
+  private edgeK = { value: 0 };
+  private sun!: THREE.DirectionalLight;
+  private shadowOn = false;
+  private shadowPlane: THREE.Mesh | null = null;
 
   constructor(public canvas: HTMLCanvasElement, public doc: VoxDocument) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
@@ -81,6 +86,29 @@ export class Viewport {
     const sun = new THREE.DirectionalLight(0xffffff, 2.1);
     sun.position.set(0.35, 1, 0.55);
     this.scene.add(sun);
+    this.scene.add(sun.target);
+    this.sun = sun;
+    // voxel edge lines, drawn in the surface shader
+    for (const m of [this.material, this.otherMat]) {
+      m.onBeforeCompile = (sh) => {
+        sh.uniforms.uEdge = this.edgeK;
+        sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nvarying vec3 vWp;')
+          .replace('#include <project_vertex>', '#include <project_vertex>\nvWp = (modelMatrix * vec4(transformed, 1.0)).xyz;');
+        sh.fragmentShader = sh.fragmentShader.replace('#include <common>', '#include <common>\nvarying vec3 vWp;\nuniform float uEdge;')
+          .replace('#include <dithering_fragment>', `#include <dithering_fragment>
+          if (uEdge > 0.0) {
+            vec3 fn = abs(normalize(cross(dFdx(vWp), dFdy(vWp))));
+            vec3 f = abs(fract(vWp + 0.5) - 0.5);
+            float e = 1.0;
+            if (fn.x < 0.5) e = min(e, f.x);
+            if (fn.y < 0.5) e = min(e, f.y);
+            if (fn.z < 0.5) e = min(e, f.z);
+            float w = max(fwidth(e), 1e-4);
+            float line = 1.0 - smoothstep(0.035, 0.035 + w * 1.5, e);
+            gl_FragColor.rgb *= 1.0 - line * 0.45 * uEdge;
+          }`);
+      };
+    }
     const fill = new THREE.DirectionalLight(0xffffff, 0.35);
     fill.position.set(-0.6, 0.3, -0.8);
     this.scene.add(fill);
@@ -236,12 +264,52 @@ export class Viewport {
           if (g.indices.length) { const m = new THREE.Mesh(arraysToGeometry(g), this.glassMat); m.renderOrder = 1; list.push(m); }
         }
         if (!list.length) continue;
-        for (const m of list) { if (off) m.position.set(off[0], off[1], off[2]); this.scene.add(m); }
+        for (const m of list) { if (off) m.position.set(off[0], off[1], off[2]); m.castShadow = m.receiveShadow = this.shadowOn; this.scene.add(m); }
         meshes.set(key, list);
       }
       grid.dirty.clear();
     }
     if (changed) this.requestRender();
+  }
+  setEdges(on: boolean) { this.edgeK.value = on ? 1 : 0; this.requestRender(); }
+  get edges() { return this.edgeK.value > 0; }
+  setWire(on: boolean) { this.material.wireframe = this.otherMat.wireframe = on; this.requestRender(); }
+  get wire() { return this.material.wireframe; }
+  get shadows() { return this.shadowOn; }
+  /** Cast shadows from the main light (fits the light to the model). */
+  setShadows(on: boolean) {
+    this.shadowOn = on;
+    this.renderer.shadowMap.enabled = on;
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
+    this.sun.castShadow = on;
+    if (!this.shadowPlane) {
+      this.shadowPlane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new THREE.ShadowMaterial({ opacity: 0.3 }));
+      this.shadowPlane.receiveShadow = true;
+      this.scene.add(this.shadowPlane);
+    }
+    this.shadowPlane.visible = on;
+    this.fitShadow();
+    for (const m of this.objMeshes.values()) for (const list of m.values()) for (const x of list) { x.castShadow = x.receiveShadow = on; }
+    this.material.needsUpdate = this.otherMat.needsUpdate = true;
+    this.requestRender();
+  }
+  fitShadow() {
+    if (!this.shadowOn) return;
+    const b = this.doc.merged().bounds();
+    const c = b ? new THREE.Vector3((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2) : new THREE.Vector3();
+    const r = b ? Math.max(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) + 4 : 16;
+    const sc = this.sun.shadow.camera;
+    sc.left = sc.bottom = -r; sc.right = sc.top = r; sc.near = 0.1; sc.far = r * 6;
+    sc.updateProjectionMatrix();
+    this.sun.target.position.copy(c);
+    this.sun.position.copy(c).add(new THREE.Vector3(0.35, 1, 0.55).normalize().multiplyScalar(r * 3));
+    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.shadow.bias = -0.0005;
+    this.sun.shadow.normalBias = 0.02;
+    if (this.shadowPlane) {
+      this.shadowPlane.scale.set(r * 4, 1, r * 4);
+      this.shadowPlane.position.set(c.x, (b ? b.min[1] : this.groundY) - 0.002, c.z);
+    }
   }
   /** Shift objects' meshes while they're dragged (null clears). */
   setObjectOffset(ids: number[] | null, d?: Vec3) {
@@ -335,7 +403,7 @@ export class Viewport {
     if (!b) {
       this.boundsBox.visible = false;
     } else {
-      this.boundsBox.visible = true;
+      this.boundsBox.visible = this.showBounds;
       const sx = b.max[0] - b.min[0] + 1, sy = b.max[1] - b.min[1] + 1, sz = b.max[2] - b.min[2] + 1;
       this.boundsBox.scale.set(sx, sy, sz);
       this.boundsBox.position.set(b.min[0] + sx / 2, b.min[1] + sy / 2, b.min[2] + sz / 2);

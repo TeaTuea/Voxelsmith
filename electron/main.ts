@@ -96,8 +96,8 @@ async function addRecent(p: string) {
   await fs.writeFile(recentPath(), JSON.stringify(list));
 }
 
-ipcMain.handle('dialog:open', async (_e, filters: Filter[], title?: string) => {
-  const r = await dialog.showOpenDialog(win!, { title, filters, properties: ['openFile'] });
+ipcMain.handle('dialog:open', async (_e, filters: Filter[], title?: string, defaultPath?: string) => {
+  const r = await dialog.showOpenDialog(win!, { title, filters, defaultPath, properties: ['openFile'] });
   if (r.canceled || !r.filePaths[0]) return null;
   const p = r.filePaths[0];
   return { path: p, name: path.basename(p), data: new Uint8Array(await fs.readFile(p)) };
@@ -193,6 +193,31 @@ ipcMain.handle('dialog:open-dir', async (_e, title?: string, defaultPath?: strin
 });
 
 /** List models in a folder, newest first, with the thumbnail stored in .vsmith headers. */
+// files in a folder with one of the given extensions
+ipcMain.handle('fs:list', async (_e, dir: string, exts: string[]) => {
+  try {
+    const names = await fs.readdir(dir);
+    return names.filter((n) => exts.some((x) => n.toLowerCase().endsWith('.' + x))).sort().map((n) => path.join(dir, n));
+  } catch { return []; }
+});
+
+// a sub-folder (shader, ibl, palette) of a local MagicaVoxel install, if there is one
+ipcMain.handle('magica:dir', async (_e, sub: string) => {
+  const home = app.getPath('home');
+  const roots = [path.join(home, 'Apps'), home, path.join(home, 'Desktop'), path.join(home, 'Downloads'), path.join(home, 'Documents'), 'C:\\', 'C:\\Program Files', 'D:\\'];
+  for (const r of roots) {
+    let names: string[] = [];
+    try { names = await fs.readdir(r); } catch { continue; }
+    for (const n of names.filter((x) => /magica/i.test(x))) {
+      const base = path.join(r, n);
+      for (const cand of [base, ...(await fs.readdir(base).catch(() => [] as string[])).map((x) => path.join(base, x))]) {
+        try { if ((await fs.stat(path.join(cand, sub))).isDirectory() && (await fs.stat(path.join(cand, 'config'))).isDirectory()) return path.join(cand, sub); } catch { /* next */ }
+      }
+    }
+  }
+  return null;
+});
+
 ipcMain.handle('projects:list', async (_e, dir: string) => {
   let names: string[] = [];
   try { names = await fs.readdir(dir); } catch { return null; }

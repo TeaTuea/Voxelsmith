@@ -380,3 +380,10 @@ body.render-mode .nav-btn, body.render-mode .vbar.top { }
 .xyz input { width: 60px; }
 .dp-head.many .dp-title { position: static; transform: none; margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .dp-head.many .dp-actions { flex: none; }
+.rhint { font-size: 11px; opacity: 0.55; padding: 2px 0 0; }
+.env-name { max-width: 90px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rpanel .g3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 3px; margin-bottom: 6px; }
+.rpanel button.small { padding: 2px 8px; }
+.mat-head { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
+.mat-head .mat-idx { flex: 1; margin: 0; }
+.mat-head .icon-btn { padding: 2px; }
