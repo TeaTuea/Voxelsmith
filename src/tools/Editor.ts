@@ -31,7 +31,8 @@ type Op =
   | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
   | { kind: 'select'; x0: number; y0: number; x1: number; y1: number; mode: 'replace' | 'add' | 'sub' }
   | { kind: 'floatDrag'; axis: number; value: number; start: THREE.Vector3; startOffset: Vec3; moved: boolean }
-  | { kind: 'objDrag'; axis: number; value: number; start: THREE.Vector3; ids: number[]; d: Vec3; moved: boolean };
+  | { kind: 'objDrag'; axis: number; value: number; start: THREE.Vector3; ids: number[]; d: Vec3; moved: boolean }
+  | { kind: 'objBox'; x0: number; y0: number; x1: number; y1: number; add: boolean };
 
 const key = (x: number, y: number, z: number) => x + ',' + y + ',' + z;
 const ACTION_COLOR: Record<Action, number> = { add: 0x7dffa0, erase: 0xff6b6b, paint: 0xffd166 };
@@ -41,6 +42,13 @@ const MAX_FLOOD = 2_000_000;
 export class Editor {
   action: Action = 'add';
   brush: Brush = 'voxel';
+  /** keep brush strokes, boxes and lines on one plane across this axis (null: follow the surface) */
+  axisLock: number | null = null;
+  /** object mode: clicking a surface places a linked copy of the active object there */
+  stampMode = false;
+  /** X held: a click moves the orbit point there */
+  holdFocus = false;
+  private marquee: HTMLDivElement | null = null;
   /** in an animation, moving objects changes only this frame and later ones */
   animMove = false;
   /** box brush grows out from the first click in both directions */
@@ -152,7 +160,7 @@ export class Editor {
     }
     if (this.tool === 'select') { this.onHint('Drag a box · pull for depth · click · Shift: add · Alt+Shift: remove'); return; }
     if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour'); return; }
-    if (this.tool === 'object') { this.onHint('Click an object to edit it · drag to move · Shift: add to selection · arrows/PgUp/PgDn: nudge · Tab: back'); return; }
+    if (this.tool === 'object') { this.onHint(this.stampMode ? 'Click a surface to place a linked copy of the active object · P: stop stamping' : 'Click an object to edit it · drag to move or drag a box · Shift: add · arrows/PgUp/PgDn: nudge · P: stamp · Tab: back'); return; }
     const verb = { add: 'attach', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
       voxel: `Click or drag to ${verb}`,
@@ -345,6 +353,11 @@ export class Editor {
     try { this.vp.canvas.setPointerCapture(e.pointerId); } catch { /* synthetic events */ }
     this.lastClient = { x: e.clientX, y: e.clientY };
 
+    if (this.holdFocus) {
+      const h = this.vp.pick(e.clientX, e.clientY, false);
+      if (h) this.vp.cam.focusOn(new THREE.Vector3(h.pos[0] + 0.5, h.pos[1] + 0.5, h.pos[2] + 0.5));
+      return;
+    }
     if (this.floating) return this.floatDown(e);
     if (this.tool === 'object') return this.objectDown(e);
     const act = this.doc.activeObject;
@@ -390,7 +403,8 @@ export class Editor {
     if (!h) return;
     const t = this.target(h);
     if (!t) return;
-    const axis = this.axisOf(h.normal);
+    const axis = this.axisLock ?? this.axisOf(h.normal);
+    if (this.axisLock !== null && !h.normal[axis]) h.normal = h.normal.map((_, a) => (a === axis ? 1 : 0)) as Vec3;
     const label = { add: 'Add', erase: 'Erase', paint: 'Paint' }[this.action];
 
     switch (this.brush) {
@@ -476,8 +490,27 @@ export class Editor {
 
   // ------------------------------------------------------------ world mode (whole objects)
   private objectDown(e: PointerEvent) {
+    if (this.stampMode) {
+      const h = this.vp.pick(e.clientX, e.clientY);
+      const src = this.doc.activeObject;
+      const b = src.grid.bounds();
+      if (!h || !b) return;
+      const t = h.voxel ? [h.pos[0] + h.normal[0], h.pos[1] + h.normal[1], h.pos[2] + h.normal[2]] : h.pos;
+      // the copy's bottom centre lands on the clicked cell (or hangs below a ceiling, beside a wall)
+      const c = [Math.floor((b.min[0] + b.max[0]) / 2), b.min[1], Math.floor((b.min[2] + b.max[2]) / 2)];
+      if (h.normal[1] < 0) c[1] = b.max[1];
+      if (h.normal[0]) c[0] = h.normal[0] > 0 ? b.min[0] : b.max[0];
+      if (h.normal[2]) c[2] = h.normal[2] > 0 ? b.min[2] : b.max[2];
+      const o = this.doc.stampInstance(src.id, [t[0] - c[0], t[1] - c[1], t[2] - c[2]]);
+      if (o) { this.objSelection = new Set([o.id]); this.onChange(); }
+      return;
+    }
     const i = this.vp.pickObject(e.clientX, e.clientY);
-    if (i < 0) { if (!e.shiftKey) { this.objSelection.clear(); this.onChange(); } return; }
+    if (i < 0) {
+      // drag a box over empty space to pick several objects
+      this.op = { kind: 'objBox', x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, add: e.shiftKey };
+      return;
+    }
     const o = this.doc.objects[i];
     if (e.shiftKey && this.objSelection.size) {
       if (this.objSelection.has(o.id) && this.objSelection.size > 1) this.objSelection.delete(o.id); else this.objSelection.add(o.id);
@@ -608,6 +641,19 @@ export class Editor {
       case 'floatDrag':
         this.floatMove(e);
         break;
+      case 'objBox': {
+        op.x1 = e.clientX; op.y1 = e.clientY;
+        if (!this.marquee) {
+          this.marquee = document.createElement('div');
+          this.marquee.className = 'marquee';
+          document.body.appendChild(this.marquee);
+        }
+        const st = this.marquee.style;
+        st.display = 'block';
+        st.left = `${Math.min(op.x0, op.x1)}px`; st.top = `${Math.min(op.y0, op.y1)}px`;
+        st.width = `${Math.abs(op.x1 - op.x0)}px`; st.height = `${Math.abs(op.y1 - op.y0)}px`;
+        break;
+      }
       case 'objDrag': {
         const p = this.vp.rayPlane(e.clientX, e.clientY, op.axis, op.value);
         if (!p) break;
@@ -680,6 +726,27 @@ export class Editor {
         this.op = null;
         if (!op.moved) this.commitFloat();
         break;
+      case 'objBox': {
+        this.op = null;
+        if (this.marquee) this.marquee.style.display = 'none';
+        const x0 = Math.min(op.x0, op.x1), x1 = Math.max(op.x0, op.x1), y0 = Math.min(op.y0, op.y1), y1 = Math.max(op.y0, op.y1);
+        if (x1 - x0 < 4 && y1 - y0 < 4) { if (!op.add) { this.objSelection.clear(); this.doc.emit('objects'); this.onChange(); } break; }
+        const rect = this.vp.canvas.getBoundingClientRect();
+        const out = { x: 0, y: 0 };
+        const picked = op.add ? new Set(this.objSelection) : new Set<number>();
+        for (const o of this.doc.objects) {
+          if (!this.doc.isShown(o) || this.doc.isLocked(o)) continue;
+          const b = o.grid.bounds();
+          if (!b) continue;
+          this.vp.project((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2, out, rect);
+          if (out.x >= x0 && out.x <= x1 && out.y >= y0 && out.y <= y1) picked.add(o.id);
+        }
+        this.objSelection = picked;
+        if (picked.size) { const i = this.doc.objects.findIndex((o) => picked.has(o.id)); if (i >= 0 && !picked.has(this.doc.activeObject.id)) this.doc.setActive(i); }
+        this.doc.emit('objects');
+        this.onChange();
+        break;
+      }
       case 'objDrag':
         this.op = null;
         this.vp.setObjectOffset(null);

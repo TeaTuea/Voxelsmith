@@ -572,6 +572,23 @@ export class VoxDocument {
     if (asInstances) this.syncInstances();
     return made;
   }
+  /** Place a linked copy of an object, shifted by d. */
+  stampInstance(srcId: number, d: Vec3) {
+    let src = this.objects.find((o) => o.id === srcId);
+    if (!src) return null;
+    let off: Vec3 = [...d];
+    if (src.instanceOf !== undefined) {
+      const so = src.offset ?? [0, 0, 0];
+      off = [d[0] + so[0], d[1] + so[1], d[2] + so[2]];
+      src = this.objects.find((o) => o.id === src!.instanceOf) ?? src;
+    }
+    const o: SceneObject = { ...newObject(this.uniqueName(src.name || 'obj'), new VoxelGrid(), true), layer: src.layer, rot: src.rot, group: src.group, instanceOf: src.id, offset: off };
+    const list = this.objects.slice();
+    list.push(o);
+    this.objectsCmd('Stamp object', list, this.activeObject);
+    this.syncInstances();
+    return o;
+  }
   /** Delete several objects in one step. */
   deleteObjects(ids: number[]) {
     const list = this.objects.filter((o) => !ids.includes(o.id));

@@ -112,8 +112,8 @@ export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTML
       row.classList.add('sub-open');
     };
     if (it.submenu) {
-      row.onclick = (e) => { e.stopPropagation(); openSub(); };
-      row.onmouseenter = openSub;
+      // submenus open on click only, so moving down the menu never pops one open
+      row.onclick = (e) => { e.stopPropagation(); if (row.classList.contains('sub-open')) { closeMenus(level + 1); row.classList.remove('sub-open'); } else openSub(); };
     } else {
       row.onmouseenter = () => { closeMenus(level + 1); m.querySelectorAll('.menu-item.sub-open').forEach((e) => e.classList.remove('sub-open')); };
     }

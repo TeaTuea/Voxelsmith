@@ -58,6 +58,7 @@ uniform float uFocus;
 uniform float uFogSigma;
 uniform vec3 uFogColor;
 uniform float uCloudK;
+uniform int uPass;        // 0 colour, 1 depth, 2 normal
 
 uint seed;
 uint pcg(uint v) { uint s = v * 747796405u + 2891336453u; uint w = ((s >> ((s >> 28u) + 4u)) ^ s) * 277803737u; return (w >> 22u) ^ w; }
@@ -196,6 +197,24 @@ void main() {
     rd = normalize(fp - ro);
   }
 
+  if (uPass > 0) {
+    float tv = 1e30; uint v = 0u; vec3 n = vec3(0.0); vec3 dm = vec3(1.0);
+    bool hit = trace(ro, rd, 0u, false, tv, v, n, dm);
+    float tg = 1e30;
+    if (uGround && rd.y < 0.0 && ro.y > uGroundY) tg = (uGroundY - ro.y) / rd.y;
+    if (!hit) tv = 1e30;
+    float t = min(tv, tg);
+    if (tg < tv) n = vec3(0, 1, 0);
+    vec4 o = vec4(0.0);
+    if (t < 1e29) {
+      if (uPass == 1) { float span = float(max(uDims.x, max(uDims.y, uDims.z))); float dz = length(uCamPos - (ro + rd * t)); o = vec4(vec3(clamp(1.0 - (dz - uFocus + span) / (span * 2.5), 0.0, 1.0)), 1.0); }
+      else o = vec4(n * 0.5 + 0.5, 1.0);
+    }
+    vec4 prev = uFrame == 0 ? vec4(0.0) : texelFetch(uPrev, px, 0);
+    outColor = prev + o;
+    return;
+  }
+
   vec3 L = vec3(0.0), T = vec3(1.0);
   float alpha = 1.0;
   uint inside = 0u;
@@ -211,9 +230,20 @@ void main() {
     // inside a cloud: scatter somewhere before leaving it
     if (inCloud) {
       vec4 m2 = mat2Of(inside);
+      vec4 mm = matOf(inside);
       float sigma = max(m2.w * uCloudK, 1e-4);
       float sd = -log(max(rnd(), 1e-7)) / sigma;
       if (!hitV) { tv = boxExit(ro, rd); v = 0u; }
+      if (mm.y > 0.5) {
+        // dark smoke soaks up light; glowing smoke adds its own
+        vec3 alb = texelFetch(uPal, ivec2(int(inside), 0), 0).rgb;
+        float tr = exp(-sigma * tv);
+        if (mm.y > 1.5) L += T * alb * mm.w * (1.0 - tr);
+        T *= mix(alb * 0.3, vec3(1.0), tr);
+        ro = ro + rd * tv;
+        inside = v; inCloud = v != 0u && matOf(v).x > 4.5;
+        continue;
+      }
       if (sd < tv) {
         vec3 p = ro + rd * sd;
         vec3 alb = texelFetch(uPal, ivec2(int(inside), 0), 0).rgb;
@@ -394,6 +424,7 @@ void main() {
   float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
   col = max(mix(vec3(lum), col, uSat), 0.0);
   vec3 c = uTone == 0 ? aces(col) : uTone == 1 ? filmic(col) : clamp(col, 0.0, 1.0);
+  if (uTone == 3) { c = clamp(s.rgb, 0.0, 1.0); outColor = vec4(c * clamp(s.a, 0.0, 1.0), clamp(s.a, 0.0, 1.0)); return; }
   c = mix(12.92 * c, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
   float al = clamp(s.a, 0.0, 1.0);
   outColor = vec4(c * al, al);
@@ -515,7 +546,8 @@ export class PathTracer {
       c.setHex(p.get(i), THREE.SRGBColorSpace);
       pal.set([c.r, c.g, c.b, 1], i * 4);
       const m = mats[i];
-      mat.set([types[m.type], m.rough, m.ior, m.emit], i * 4);
+      const rough = m.type === 'cloud' ? ({ scatter: 0, absorb: 1, emit: 2 }[m.media ?? 'scatter']) : m.rough;
+      mat.set([types[m.type], rough, m.ior, m.emit], i * 4);
       mat2.set([m.spec ?? 0.5, m.metal ?? 1, m.trans ?? 1, m.density ?? 0.3], i * 4);
     }
     for (const [tex, data] of [[this.pal, pal], [this.mat, mat], [this.mat2, mat2]] as const) {
@@ -672,6 +704,7 @@ export class PathTracer {
     gl.uniform1f(u('uFogSigma'), s.fog > 0 ? (s.fog * s.fog * 0.3) / Math.max(8, size) : 0);
     gl.uniform3fv(u('uFogColor'), lin(s.fogColor, 1));
     gl.uniform1f(u('uCloudK'), 1.5);
+    gl.uniform1i(u('uPass'), { color: 0, depth: 1, normal: 2 }[s.pass ?? 'color'] ?? 0);
     gl.bindVertexArray(this.quad);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     this.frame++;
@@ -721,7 +754,7 @@ export class PathTracer {
     gl.uniform1i(su('uBloom'), 1);
     gl.uniform1f(su('uBloomK'), s.bloom);
     gl.uniform1f(su('uExposure'), s.exposure);
-    gl.uniform1i(su('uTone'), { aces: 0, filmic: 1, linear: 2 }[s.tone] ?? 0);
+    gl.uniform1i(su('uTone'), (s.pass ?? 'color') !== 'color' ? 3 : { aces: 0, filmic: 1, linear: 2 }[s.tone] ?? 0);
     gl.uniform1f(su('uSat'), s.saturation);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);

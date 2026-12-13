@@ -19,9 +19,14 @@ export class OrbitCamera {
   preset: MousePreset = 'default';
   /** Space held: left-drag orbits, Shift+Space+left-drag pans (handy on touchpads) */
   spaceHeld = false;
+  /** a held key turns left-drag into zoom or orbit */
+  holdZoom = false;
+  holdOrbit = false;
+  /** set when a held-key drag actually moved (so the key's tap action is skipped) */
+  holdUsed = false;
   invertY = false;
   private aspect = 1;
-  private drag: null | { mode: 'orbit' | 'pan'; x: number; y: number } = null;
+  private drag: null | { mode: 'orbit' | 'pan' | 'zoom'; x: number; y: number } = null;
   private changed = true;
   // smooth transitions for view snaps
   private anim: null | { t: number; from: number[]; to: number[] } = null;
@@ -50,8 +55,10 @@ export class OrbitCamera {
   }
 
   /** Returns 'orbit' | 'pan' | null for this pointer event under the active preset. */
-  private modeFor(e: PointerEvent): 'orbit' | 'pan' | null {
+  private modeFor(e: PointerEvent): 'orbit' | 'pan' | 'zoom' | null {
     if (this.spaceHeld && e.button === 0) return e.shiftKey ? 'orbit' : 'pan';
+    if (this.holdZoom && e.button === 0) return 'zoom';
+    if (this.holdOrbit && e.button === 0) return 'orbit';
     if (this.preset === 'blender') {
       if (e.button === 1) return e.shiftKey ? 'pan' : 'orbit';
       if (e.button === 2) return 'pan';
@@ -99,7 +106,10 @@ export class OrbitCamera {
     const dx = e.clientX - this.drag.x, dy = e.clientY - this.drag.y;
     this.drag.x = e.clientX;
     this.drag.y = e.clientY;
-    if (this.drag.mode === 'orbit') {
+    if (this.holdZoom || this.holdOrbit) this.holdUsed = true;
+    if (this.drag.mode === 'zoom') {
+      this.dist = Math.max(1, Math.min(5000, this.dist * Math.exp(dy * 0.006)));
+    } else if (this.drag.mode === 'orbit') {
       this.yaw -= dx * 0.008;
       this.pitch = Math.max(-1.55, Math.min(1.55, this.pitch + dy * 0.008 * (this.invertY ? -1 : 1)));
     } else {
@@ -160,6 +170,22 @@ export class OrbitCamera {
     const fov = (this.persp.fov * Math.PI) / 180;
     const d = radius / Math.sin(fov / 2) * 1.05;
     this.animateTo(this.yaw, this.pitch, d, center);
+  }
+
+  /** Turn to look straight at a surface (normal points at the viewer) centred on a point. */
+  face(normal: [number, number, number], at: THREE.Vector3) {
+    const [x, y, z] = normal;
+    let yaw = this.yaw, pitch = 0;
+    if (y > 0.5) pitch = 1.5699;
+    else if (y < -0.5) pitch = -1.5699;
+    else yaw = Math.atan2(x, z);
+    while (yaw - this.yaw > Math.PI) yaw -= Math.PI * 2;
+    while (yaw - this.yaw < -Math.PI) yaw += Math.PI * 2;
+    this.animateTo(yaw, pitch, this.dist, at.clone());
+  }
+  /** Orbit around a new point without moving the view direction. */
+  focusOn(at: THREE.Vector3) {
+    this.animateTo(this.yaw, this.pitch, Math.max(2, this.camera.position.distanceTo(at)), at.clone());
   }
 
   /** Snap to a named view. */

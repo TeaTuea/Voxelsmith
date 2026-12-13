@@ -17,6 +17,8 @@ export interface Material {
   trans: number;
   /** thickness of cloud / smoke (0..1) */
   density: number;
+  /** cloud kind: light-scattering, light-absorbing (dark smoke), or glowing (fire) */
+  media?: 'scatter' | 'absorb' | 'emit';
 }
 
 export const DEFAULT_MATERIAL: Material = { type: 'diffuse', rough: 0.2, ior: 1.5, emit: 2, spec: 0.5, metal: 1, trans: 1, density: 0.3 };
@@ -26,7 +28,7 @@ export function defaultMaterials(): Material[] {
 }
 
 export function sameMaterial(a: Material, b: Material) {
-  return a.type === b.type && a.rough === b.rough && a.ior === b.ior && a.emit === b.emit && a.spec === b.spec && a.metal === b.metal && a.trans === b.trans && a.density === b.density;
+  return a.type === b.type && a.rough === b.rough && a.ior === b.ior && a.emit === b.emit && a.spec === b.spec && a.metal === b.metal && a.trans === b.trans && a.density === b.density && (a.media ?? 'scatter') === (b.media ?? 'scatter');
 }
 
 export interface RenderSettings {
@@ -70,6 +72,8 @@ export interface RenderSettings {
   envIntensity: number;
   groundGrid: boolean;
   denoise: number;
+  /** what Save image writes: the picture, distance from the camera, or surface directions */
+  pass: 'color' | 'depth' | 'normal';
 }
 
 export const DEFAULT_RENDER: RenderSettings = {
@@ -107,4 +111,5 @@ export const DEFAULT_RENDER: RenderSettings = {
   envIntensity: 1,
   groundGrid: false,
   denoise: 0,
+  pass: 'color',
 };

@@ -387,3 +387,5 @@ body.render-mode .nav-btn, body.render-mode .vbar.top { }
 .mat-head { display: flex; align-items: center; gap: 2px; margin-bottom: 4px; }
 .mat-head .mat-idx { flex: 1; margin: 0; }
 .mat-head .icon-btn { padding: 2px; }
+.marquee { position: fixed; display: none; border: 1px solid #7aa2ff; background: rgba(122, 162, 255, 0.12); pointer-events: none; z-index: 50; }
+.sw.msel { outline: 2px dashed #ffd166; outline-offset: -2px; }

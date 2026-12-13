@@ -44,9 +44,10 @@ interface Settings {
 const DEFAULT_SETTINGS: Settings = { mousePreset: 'default', autosaveSec: 60, showGrid: true, xraySelect: true, invertY: false, keys: {}, seeThroughGlass: false, edges: false, wire: false, shadows: false, showBounds: true, uiScale: window.screen.width >= 2300 ? 1.3 : window.screen.width >= 1800 ? 1.15 : 1 };
 
 const MODEL_FILTERS = [
-  { name: 'Voxel models', extensions: ['vox', 'vsmith'] },
+  { name: 'Voxel models', extensions: ['vox', 'vsmith', 'qb', 'xraw', 'schematic', 'schem'] },
   { name: 'Voxelsmith project', extensions: ['vsmith'] },
   { name: 'VOX model', extensions: ['vox'] },
+  { name: 'Qubicle, XRAW, Minecraft schematic', extensions: ['qb', 'xraw', 'schematic', 'schem'] },
 ];
 
 const isMac = navigator.platform.toLowerCase().includes('mac');
@@ -221,6 +222,8 @@ export class App {
   }
 
   private syncers: (() => void)[] = [];
+  /** keys held for camera drags: X focus click, Z zoom drag, K orbit drag */
+  private held = new Set<string>();
 
   private buildPanels() {
     const D = this.dock;
@@ -228,7 +231,24 @@ export class App {
     this.el.palGrid = h('div', { class: 'pal-grid', role: 'listbox', 'aria-label': 'Palette' });
     for (let i = 1; i < 256; i++) {
       const sw = h('button', { class: 'sw', 'data-i': i, draggable: true, title: '' });
-      sw.addEventListener('click', () => this.ed.setColor(i));
+      sw.addEventListener('click', (e) => {
+        // Ctrl: add/remove from the colour set scripts use; Shift: a run of colours
+        if (e.ctrlKey || e.metaKey) {
+          if (!this.colorSels.length) this.colorSels = [this.ed.color];
+          const k = this.colorSels.indexOf(i);
+          if (k >= 0) this.colorSels.splice(k, 1); else this.colorSels.push(i);
+          this.ed.onChange();
+          return;
+        }
+        if (e.shiftKey) {
+          const a = Math.min(i, this.ed.color), b = Math.max(i, this.ed.color);
+          this.colorSels = Array.from({ length: b - a + 1 }, (_, k) => a + k);
+          this.ed.onChange();
+          return;
+        }
+        this.colorSels = [];
+        this.ed.setColor(i);
+      });
       sw.addEventListener('contextmenu', (e) => { e.preventDefault(); this.swatchMenu(i, e.clientX, e.clientY); });
       sw.addEventListener('dragstart', (e) => { e.stopPropagation(); e.dataTransfer!.setData('text/x-swatch', String(i)); });
       sw.addEventListener('dragover', (e) => { if (e.dataTransfer!.types.includes('text/x-swatch')) e.preventDefault(); });
@@ -531,6 +551,10 @@ export class App {
     const metal = slider('Metal', 0, 1, 0.01, () => M().metal, (v) => putM({ metal: v }), (v) => v.toFixed(2));
     const trans = slider('Clear', 0, 1, 0.01, () => M().trans, (v) => putM({ trans: v }), (v) => v.toFixed(2));
     const dens = slider('Density', 0, 1, 0.01, () => M().density, (v) => putM({ density: v }), (v) => v.toFixed(2));
+    const mediaSel = h('select', { onchange: (e: Event) => { putM({ media: (e.target as HTMLSelectElement).value as Material['media'] }); this.doc.sealMaterialEdit(); } },
+      h('option', { value: 'scatter' }, 'Cloud'), h('option', { value: 'absorb' }, 'Dark smoke'), h('option', { value: 'emit' }, 'Fire / glow'));
+    const media = h('label', { class: 'rrow' }, h('span', { class: 'rl' }, 'Kind'), mediaSel);
+    const glow = slider('Glow', 0, 20, 0.1, () => M().emit, (v) => putM({ emit: v }), (v) => v.toFixed(1));
     this.el.matIdx = h('div', { class: 'mat-idx' });
     D.add({
       id: 'material', title: 'Material', mode: 'render',
@@ -539,7 +563,7 @@ export class App {
           h('button', { class: 'icon-btn', title: `Copy material (${MOD}+C)`, onclick: () => this.runAction('mtlCopy') }, icon(ICONS.copy)),
           h('button', { class: 'icon-btn', title: `Paste material (${MOD}+V)`, onclick: () => this.runAction('mtlPaste') }, icon(ICONS.paste)),
           h('button', { class: 'icon-btn', title: `Reset material (${this.keymap.label('mtlReset')})`, onclick: () => this.runAction('mtlReset') }, icon(ICONS.undo))),
-        h('div', { class: 'g2' }, ...typeBtns), rough, metal, spec, ior, trans, emit, dens),
+        h('div', { class: 'g2' }, ...typeBtns), rough, metal, spec, ior, trans, emit, media, dens, glow),
     });
     this.renderSyncers.push(() => {
       const m = M();
@@ -551,6 +575,9 @@ export class App {
       metal.style.display = m.type === 'metal' ? '' : 'none';
       spec.style.display = m.type === 'plastic' ? '' : 'none';
       dens.style.display = m.type === 'cloud' ? '' : 'none';
+      media.style.display = m.type === 'cloud' ? '' : 'none';
+      mediaSel.value = m.media ?? 'scatter';
+      glow.style.display = m.type === 'cloud' && m.media === 'emit' ? '' : 'none';
       this.el.matIdx.innerHTML = '';
       this.el.matIdx.append(h('span', { class: 'dot', style: { background: toHex(this.doc.palette.get(this.ed.color)) } }), `#${this.ed.color}`);
     });
@@ -654,6 +681,7 @@ export class App {
         color('Colour', () => R().bgColor, (v) => set({ bgColor: v })),
         h('label', { class: 'rrow' }, h('span', { class: 'rl' }, 'Size'), size),
         h('label', { class: 'rrow' }, h('span', { class: 'rl' }, 'Preview'), scale),
+        pick('Pass', [['color', 'Picture'], ['depth', 'Depth'], ['normal', 'Normals']], () => R().pass ?? 'color', (v) => set({ pass: v })),
         h('div', { class: 'rrow' }, h('span', { class: 'rl' }, 'Samples'), this.el.samples),
         h('button', { class: 'primary', onclick: () => this.saveRender() }, 'Save image'),
       ),
@@ -1391,7 +1419,7 @@ export class App {
   private renderEditorState() {
     for (const s of this.syncers) s();
     const sw = this.el.palGrid.children;
-    for (let i = 1; i < 256; i++) { const e = sw[i - 1] as HTMLElement; e.classList.toggle('on', i === this.ed.color); e.classList.toggle('locked', this.ed.lockedColors.has(i)); }
+    for (let i = 1; i < 256; i++) { const e = sw[i - 1] as HTMLElement; e.classList.toggle('on', i === this.ed.color); e.classList.toggle('locked', this.ed.lockedColors.has(i)); e.classList.toggle('msel', this.colorSels.includes(i)); }
     const c = this.doc.palette.get(this.ed.color);
     this.el.activeIdx.textContent = this.colorLabel(this.ed.color);
     this.picker.set(c);
@@ -2132,6 +2160,15 @@ export class App {
         render = r.extra?.render as Partial<RenderSettings> | undefined;
         cameras = r.extra?.cameras as (CamState | null)[] | undefined;
         this.doc.savePath = path;
+      } else if (/\.(qb|xraw|schematic|schem)$/i.test(name)) {
+        const X = await import('../io/import-extra');
+        const r = /\.qb$/i.test(name) ? X.readQB(data) : /\.xraw$/i.test(name) ? X.readXRAW(data) : await X.readSchematic(data);
+        if (!r.objects.length) throw new Error('No voxels in the file');
+        palette = r.palette;
+        grid = r.objects[0].grid;
+        objects = r.objects.length > 1 ? r.objects.map((o) => ({ name: o.name, grid: o.grid, visible: true })) : undefined;
+        // imported files are saved as new .vox next to the original
+        this.doc.savePath = null;
       } else throw new Error('Unsupported file type');
       this.doc.load(grid, palette, bounds, mats, render, notes, objects, layers, cameras);
       this.doc.filePath = path;
@@ -2577,8 +2614,33 @@ export class App {
       this.vp.cam.spaceHeld = on;
       this.el.canvas.classList.toggle('grab', on);
     };
-    window.addEventListener('keyup', (e) => { if (e.code === 'Space') setSpace(false); });
-    window.addEventListener('blur', () => setSpace(false));
+    const holds = () => {
+      const c = this.vp.cam;
+      c.holdZoom = this.held.has('z'); c.holdOrbit = this.held.has('k'); this.ed.holdFocus = this.held.has('x');
+    };
+    window.addEventListener('keyup', (e) => {
+      if (e.code === 'Space') setSpace(false);
+      const k = e.key.toLowerCase();
+      if (this.held.has(k)) {
+        this.held.delete(k);
+        // K tapped without dragging still picks the fill brush
+        if (k === 'k' && !this.vp.cam.holdUsed) this.runAction('brushFill');
+        holds();
+      }
+    });
+    window.addEventListener('blur', () => { setSpace(false); this.held.clear(); holds(); });
+    window.addEventListener('keydown', (e) => {
+      const k = e.key.toLowerCase();
+      if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || !['x', 'z', 'k'].includes(k)) return;
+      if ((e.target as HTMLElement).closest?.('input, textarea, select, .modal') || document.querySelector('.modal-back')) return;
+      if (this.ed.floating) return;
+      if (k === 'k' && this.keymap.actionFor('k') !== 'brushFill') return;
+      this.held.add(k);
+      this.vp.cam.holdUsed = false;
+      holds();
+      e.stopImmediatePropagation();
+      e.preventDefault();
+    }, true);
     window.addEventListener('keydown', (e) => {
       if (e.code === 'Space' && !(e.target as HTMLElement).closest?.('input, textarea, select, button, .modal')) {
         setSpace(true);
@@ -2637,6 +2699,8 @@ export class App {
     });
   }
 
+  /** colours picked with Ctrl/Shift+click, used by shader scripts */
+  colorSels: number[] = [];
   objClip: { items: ReturnType<VoxDocument['copyObjects']>; ref: boolean } | null = null;
   mtlClip: Material | null = null;
 
@@ -2752,7 +2816,7 @@ export class App {
       sel.addEventListener('change', build);
       build();
       const sz = box.size.map((v) => h('input', { type: 'number', min: 1, max: 512, value: String(v) }) as HTMLInputElement);
-      const cols = h('input', { type: 'text', value: saved.colors && saved.colors.trim() ? saved.colors : String(this.ed.color), title: 'Palette numbers the script may use (color_sel), space separated' }) as HTMLInputElement;
+      const cols = h('input', { type: 'text', value: this.colorSels.length ? this.colorSels.join(' ') : saved.colors && saved.colors.trim() ? saved.colors : String(this.ed.color), title: 'Palette numbers the script may use (color_sel), space separated' }) as HTMLInputElement;
       const loadBtn = h('button', { onclick: async () => {
         const f = await this.api.openFile([{ name: 'Shader script', extensions: ['txt', 'xs', 'glsl'] }], 'Shader script', await this.magicaDir('shader'));
         if (!f) return;
@@ -2838,7 +2902,7 @@ export class App {
       if (!d) { toast(`No script "${rest[0] ?? ''}"`); return; }
       const v: Record<string, number> = {};
       d.args.forEach((a, i) => { v[a.v] = rest[i + 1] !== undefined ? +rest[i + 1] : a.value; });
-      this.applyShader(d, v, this.shaderBox(), [this.ed.color]);
+      this.applyShader(d, v, this.shaderBox(), this.colorSels.length ? this.colorSels : [this.ed.color]);
       return;
     }
     if (w === 'set' && rest.length >= 2) {
@@ -2866,6 +2930,12 @@ export class App {
     this.vp.setHelpersVisible(true);
     await this.api.writeFile(p, Uint8Array.from(atob(url.split(',')[1]), (c) => c.charCodeAt(0)));
     toast('Saved');
+  }
+
+  private toggleAxis(a: number) {
+    this.ed.axisLock = this.ed.axisLock === a ? null : a;
+    this.ed.onChange();
+    toast(this.ed.axisLock === null ? 'Axis lock off' : `Drawing locked across ${'XYZ'[a]}`);
   }
 
   runAction(id: string) {
@@ -2920,7 +2990,15 @@ export class App {
       snap: () => this.snapView(),
       edges: () => view('edges'), wire: () => view('wire'), shadows: () => view('shadows'), boundsBox: () => view('showBounds'),
       console: () => this.consoleDialog(),
+      camFace: () => {
+        const hv = ed.hover;
+        if (!hv) { toast('Point at a surface'); return; }
+        cam.face(hv.normal, new THREE.Vector3(hv.pos[0] + 0.5, hv.pos[1] + 0.5, hv.pos[2] + 0.5));
+      },
+      axisX: () => this.toggleAxis(0), axisY: () => this.toggleAxis(1), axisZ: () => this.toggleAxis(2),
+      objStamp: () => { if (ed.tool !== 'object') ed.setTool('object'); ed.stampMode = !ed.stampMode; ed.onChange(); toast(ed.stampMode ? 'Stamp: click to place linked copies' : 'Stamp off'); },
     });
+    if (id === 'brushPattern' && ed.tool === 'object') { acts.objStamp(); return; }
     // object mode: clipboard and selection work on whole objects
     if (ed.tool === 'object' && this.mode === 'model') {
       const doc = this.doc;
