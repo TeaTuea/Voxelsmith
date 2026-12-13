@@ -1,9 +1,17 @@
 # Voxelsmith
 
-A desktop voxel editor for Windows 10/11 and Linux (Electron + TypeScript + Three.js).
+A voxel editor for Windows 10/11 and Linux.
+
+## Download
+Go to **[Releases](https://github.com/TeaTuea/Voxelsmith/releases/latest)** and pick your system:
+
+- **Windows:** download `Voxelsmith-Setup-….exe` and run it to install. (Or get the `.zip`, unzip it and open `Voxelsmith.exe`, no install needed.)
+- **Linux:** download `Voxelsmith-….AppImage`, right-click it -> Properties -> allow running as a program, then double-click it.
+
+Windows may warn "Windows protected your PC" because the app isn't signed. Click **More info -> Run anyway**.
 
 ## What's different
-- **No size limit, auto-fit size.** The model's size is simply the box around your voxels and updates as you build (a 42×92×17 object *is* 42×92×17). Switch **Model size → Fixed** to type a size yourself; edits outside it are blocked. **Fit to content**, **Crop to size** and **Center on grid** are one click.
+- **No size limit, auto-fit size.** The model's size is simply the box around your voxels and updates as you build (a 42×92×17 object *is* 42×92×17). Switch **Model size -> Fixed** to type a size yourself; edits outside it are blocked. **Fit to content**, **Crop to size** and **Center on grid** are one click.
 - **Unlimited undo** with a clickable **History** panel. Jump to any step.
 - **Autosave + crash recovery.** A recovery copy is written in the background (Settings sets how often). It never overwrites your file. Saves are atomic.
 - **Copy/paste that behaves.** Paste attaches the voxels to the mouse; click to place. Or nudge with the arrow keys (relative to the camera) and PgUp/PgDn, rotate with R, flip, then Enter. **Move (M)** and **Duplicate** use the same flow. Each is one undo step. The clipboard also works between files, and colours are matched to the new palette.
