@@ -23,20 +23,5 @@ A desktop voxel editor for Windows 10/11 and Linux (Electron + TypeScript + Thre
 | F, Numpad 1/3/7/0/5 | Frame, views, ortho |
 | ? | All shortcuts |
 
-## Develop
-```bash
-npm install
-npm run dev        # Vite + Electron with hot reload
-npm test           # unit tests (formats, history, mesher, glTF validation)
-npm run typecheck
-npm run dist:linux # release/Voxelsmith-<ver>-x86_64.AppImage
-npm run dist:win   # release/Voxelsmith-Setup-<ver>.exe + portable zip (needs Wine on Linux)
-```
-
-## Layout
-- `electron/`: main process (window, dialogs, atomic file writes, autosave) and preload bridge
-- `src/core/`: sparse chunked voxel grid, undo history, palette, size box, document
-- `src/render/`: greedy mesher with ambient occlusion, viewport, orbit camera
-- `src/tools/Editor.ts`: brushes, selection, clipboard, floating paste
-- `src/io/`: `.vox`, native `.vsmith`, PNG, palette formats, mesh exporters
-- `src/ui/`: app shell, menus, panels, colour picker
+## License
+© TeaTuea. All rights reserved. You may not copy, modify or redistribute this code without permission.
