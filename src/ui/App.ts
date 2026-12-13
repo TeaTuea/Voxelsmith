@@ -1656,7 +1656,9 @@ export class App {
   private async presetMenu(e: MouseEvent) {
     const x = e.clientX, y = e.clientY;
     const dir = await this.seedPalettes();
-    const [files, td] = await Promise.all([this.api.listPalettes(dir), this.api.teardownPalette()]);
+    const [all, td] = await Promise.all([this.api.listPalettes(dir), this.api.teardownPalette()]);
+    // the game's own palette is listed below; skip saved copies of it
+    const files = td ? all.filter((f) => !/^teardown\b/i.test(f)) : all;
     showMenu([
       ...files.map((f) => ({ label: f.replace(/\.[^.]+$/, ''), action: () => this.loadPaletteFile(this.join(dir, f), f) })),
       ...(td ? ['sep' as const, { label: 'Teardown', action: () => this.loadPaletteFile(td, 'Teardown.vox') }] : []),
