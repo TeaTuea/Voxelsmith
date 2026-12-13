@@ -88,7 +88,8 @@ export function closeMenus(fromLevel = 0) {
   }
 }
 
-export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTMLElement, level = 0) {
+/** altX: where the menu's right edge goes if it doesn't fit at x (submenus flip to the parent's left) */
+export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTMLElement, level = 0, altX?: number) {
   closeMenus(level);
   const m = h('div', { class: 'menu', role: 'menu' });
   for (const it of items) {
@@ -98,7 +99,7 @@ export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTML
       class: 'menu-item' + (enabled ? '' : ' disabled'),
       role: 'menuitem',
       disabled: !enabled,
-      onclick: () => { closeMenus(); it.action?.(); },
+      onclick: () => { if (it.submenu) return; closeMenus(); it.action?.(); },
     },
       h('span', { class: 'menu-check' }, it.checked?.() ? '✓' : ''),
       h('span', { class: 'menu-label' }, it.label),
@@ -107,7 +108,7 @@ export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTML
     const openSub = () => {
       const r = row.getBoundingClientRect();
       const sub = it.submenu!();
-      showMenu(sub.length ? sub : [{ label: '(empty)', enabled: () => false }], r.right - 2, r.top - 4, undefined, level + 1);
+      showMenu(sub.length ? sub : [{ label: '(empty)', enabled: () => false }], r.right - 2, r.top - 4, undefined, level + 1, m.getBoundingClientRect().left + 2);
       m.querySelectorAll('.menu-item.sub-open').forEach((e) => e.classList.remove('sub-open'));
       row.classList.add('sub-open');
     };
@@ -121,6 +122,7 @@ export function showMenu(items: MenuEntry[], x: number, y: number, anchor?: HTML
   }
   document.body.append(m);
   const r = m.getBoundingClientRect();
+  if (altX !== undefined && x + r.width > window.innerWidth - 4) x = altX - r.width;
   m.style.left = Math.max(4, Math.min(x, window.innerWidth - r.width - 4)) + 'px';
   m.style.top = Math.max(4, Math.min(y, window.innerHeight - r.height - 4)) + 'px';
   menuStack.push(m);
