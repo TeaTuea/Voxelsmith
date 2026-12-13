@@ -10,6 +10,9 @@ Go to **[Releases](https://github.com/TeaTuea/Voxelsmith/releases/latest)** and 
 
 Windows may warn "Windows protected your PC" because the app isn't signed. Click **More info -> Run anyway**.
 
+## Report a bug
+Found something broken? Fill in the **[bug report form](https://forms.gle/BaD8hjovQJ7mXQm46)**, or use **Help -> Report a bug…** in the app.
+
 ## What's different
 - **No size limit, auto-fit size.** The model's size is simply the box around your voxels and updates as you build (a 42×92×17 object *is* 42×92×17). Switch **Model size -> Fixed** to type a size yourself; edits outside it are blocked. **Fit to content**, **Crop to size** and **Center on grid** are one click.
 - **Unlimited undo** with a clickable **History** panel. Jump to any step.

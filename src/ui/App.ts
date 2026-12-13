@@ -1610,6 +1610,8 @@ export class App {
   private helpMenu(): MenuEntry[] {
     return [
       { label: 'Keyboard & mouse shortcuts', shortcut: this.keymap.label('shortcuts'), action: () => this.shortcutsDialog() },
+      { label: 'Report a bug…', action: () => window.open('https://forms.gle/BaD8hjovQJ7mXQm46') },
+      'sep',
       { label: 'About Voxelsmith', action: () => this.about() },
     ];
   }
