@@ -1,6 +1,6 @@
 import { Palette } from '../core/Palette';
 import { VoxelGrid } from '../core/VoxelGrid';
-import { defaultMaterials, type Material, type MatType } from '../core/Materials';
+import { defaultMaterials, materialKey, type Material, type MatType } from '../core/Materials';
 import { BinReader, BinWriter } from './bin';
 
 /**
@@ -155,6 +155,8 @@ export function readVox(data: Uint8Array): VoxReadResult {
           if (d._rough !== undefined) m.rough = Math.max(0, Math.min(1, +d._rough));
           if (d._ior !== undefined) m.ior = 1 + Math.max(0, +d._ior);
           if (d._emit !== undefined) m.emit = Math.max(0, +d._emit * Math.pow(10, +(d._flux ?? 0)) * 2);
+          m.raw = d;
+          m.rawKey = materialKey(m);
         }
       } else if (id === 'nTRN') {
         const nid = r.i32();
@@ -429,6 +431,8 @@ function translationsOf(frames: VoxelGrid[]): number[][] | null {
 }
 
 /** Write a scene: every object becomes its own named shape, like other voxel editors expect. */
+const OUR_MATL_KEYS = new Set(['_type', '_metal', '_rough', '_sp', '_trans', '_d', '_media_type', '_ior', '_emit', '_flux', '_plastic']);
+
 export function writeVoxScene(objects: VoxObject[], palette: Palette, materials?: Material[], extra?: Record<string, unknown>, notes?: string[], layers?: VoxLayer[]): Uint8Array {
   const shapes: ShapeOut[] = [];
   const entries: EntryOut[] = [];
@@ -595,8 +599,13 @@ export function writeVoxScene(objects: VoxObject[], palette: Palette, materials?
   if (materials) {
     for (let i = 1; i < 256; i++) {
       const m = materials[i];
-      if (m.type === 'diffuse') continue;
-      const d: Record<string, string> = { _type: '_' + m.type };
+      // unedited since load: write it back exactly as the file had it (keeps keys other tools rely on)
+      if (m.raw && m.rawKey === materialKey(m)) { const raw = m.raw; chunk(w, 'MATL', (w) => { w.i32(i); writeDict(w, raw); }); continue; }
+      if (m.type === 'diffuse' && !m.raw) continue;
+      // edited: write our keys, but keep any others the file had
+      const d: Record<string, string> = {};
+      for (const [k, v] of Object.entries(m.raw ?? {})) if (!OUR_MATL_KEYS.has(k)) d[k] = v;
+      d._type = '_' + m.type;
       if (m.type === 'metal') { d._metal = String(m.metal); d._rough = String(m.rough); }
       if (m.type === 'plastic') { d._type = '_metal'; d._metal = '0'; d._rough = String(m.rough); d._sp = String(1 + m.spec); }
       if (m.type === 'cloud') {

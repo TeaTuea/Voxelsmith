@@ -19,6 +19,15 @@ export interface Material {
   density: number;
   /** cloud kind: light-scattering, light-absorbing (dark smoke), or glowing (fire) */
   media?: 'scatter' | 'absorb' | 'emit';
+  /** the material's settings exactly as the file had them, written back untouched while unedited */
+  raw?: Record<string, string>;
+  /** materialKey() at load time: tells whether the material was edited since */
+  rawKey?: string;
+}
+
+/** compact key of the editable fields, to tell if a material changed */
+export function materialKey(m: Material) {
+  return [m.type, m.rough, m.ior, m.emit, m.spec, m.metal, m.trans, m.density, m.media ?? ''].join('|');
 }
 
 export const DEFAULT_MATERIAL: Material = { type: 'diffuse', rough: 0.2, ior: 1.5, emit: 2, spec: 0.5, metal: 1, trans: 1, density: 0.3 };

@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import { VoxDocument, sceneForSave } from '../src/core/Document';
-import { readVox, writeVoxScene } from '../src/io/vox';
+import { readVox, writeVox, writeVoxScene } from '../src/io/vox';
+import { VoxelGrid } from '../src/core/VoxelGrid';
+import { Palette } from '../src/core/Palette';
+import { defaultMaterials } from '../src/core/Materials';
 import { writeQB, writeXRAW, writeSchematic } from '../src/io/extra-export';
 import { readQB, readXRAW, readSchematic } from '../src/io/import-extra';
 
@@ -78,4 +81,27 @@ describe('smoke kinds', () => {
     expect(r.materials![6].media).toBe('emit');
     expect(r.materials![6].emit).toBeCloseTo(3, 3);
   });
+});
+
+it('materials from a file are written back exactly, edited ones keep unknown keys', () => {
+  const mats = defaultMaterials();
+  const g = new VoxelGrid(); g.set(0, 0, 0, 1);
+  // hand-made file with keys we don't model
+  const base = readVox(writeVox(g, new Palette(Array.from({ length: 256 }, (_, i) => i * 0x010101)), mats));
+  base.materials[1] = { ...base.materials[1], type: 'glass', raw: { _type: '_glass', _alpha: '0.01', _g: '0.41', _ior: '0.3', _rough: '0.1', _emit: '1', _flux: '1' } };
+  base.materials[1].rawKey = undefined;
+  const once = readVox(writeVox(g, base.palette, base.materials));
+  expect(once.materials[1].raw).toMatchObject({ _alpha: '0.01', _g: '0.41', _type: '_glass' });
+  const twice = readVox(writeVox(g, once.palette, once.materials));
+  expect(twice.materials[1].raw).toEqual(once.materials[1].raw);
+  // plain "_metal" without metalness stays exactly as it was (not turned into our plastic keys)
+  once.materials[2] = { ...once.materials[2], type: 'plastic', raw: { _type: '_metal', _rough: '0.1', _ior: '0.3', _g: '0.41' } };
+  once.materials[2].rawKey = undefined;
+  const r3 = readVox(writeVox(g, once.palette, once.materials));
+  const r4 = readVox(writeVox(g, r3.palette, r3.materials));
+  expect(r4.materials[2].raw).toEqual(r3.materials[2].raw);
+  // editing keeps the unknown keys
+  r4.materials[1].rough = 0.5;
+  const r5 = readVox(writeVox(g, r4.palette, r4.materials));
+  expect(r5.materials[1].raw).toMatchObject({ _alpha: '0.01', _g: '0.41', _rough: '0.5' });
 });
