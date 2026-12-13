@@ -394,7 +394,7 @@ export class App {
         h('button', { class: 'icon-btn', title: 'New object', onclick: () => this.doc.addObject() }, icon(ICONS.add)),
         h('button', { class: 'icon-btn', title: 'Duplicate object', onclick: () => this.doc.duplicateObject() }, icon(ICONS.dup)),
         h('button', { class: 'icon-btn', title: 'Instance: linked copy that changes with the original', onclick: () => this.doc.instanceObject() }, icon(ICONS.link)),
-        h('button', { class: 'icon-btn', title: 'Delete object', onclick: () => this.doc.deleteObject() }, icon(ICONS.trash)),
+        h('button', { class: 'icon-btn', title: 'Delete object', onclick: () => this.deletePickedObjects() }, icon(ICONS.trash)),
       ],
     });
 
@@ -976,6 +976,7 @@ export class App {
     if (q.has('objects')) { this.ptVoxDirty = true; this.renderStatus(); this.vp.updateBounds(); this.renderSize(); this.vp.updateSelection(); if (this.mode === 'render') this.syncTracer(); }
     if (q.has('file')) this.renderTitle();
     if (q.has('editor') || q.has('palette') || q.has('selection') || q.has('materials')) this.renderEditorState();
+    if (q.has('editor') || q.has('objects') || q.has('voxels') || q.has('file')) this.vp.setObjectHighlight(this.ed.tool === 'object' && this.mode === 'model' ? this.ed.pickedIds() : []);
     if (q.has('editor') || q.has('voxels')) this.renderStatus();
     if (q.has('editor') || q.has('materials') || q.has('render') || q.has('palette') || q.has('file')) this.renderRenderPanels();
     if (this.mode === 'render' && (q.has('voxels') || q.has('palette') || q.has('materials') || q.has('render') || q.has('file'))) this.syncTracer();
@@ -1027,7 +1028,7 @@ export class App {
         },
         ondblclick: () => this.renameObjectPrompt(i),
         oncontextmenu: (e: MouseEvent) => { e.preventDefault(); if (!sel.has(o.id)) { this.ed.objSelection = new Set([o.id]); } doc.setActive(i); this.objectMenu(e, i); },
-        onkeydown: (e: KeyboardEvent) => { if (e.key === 'F2') { e.preventDefault(); this.renameObjectPrompt(i); } else if (e.key === 'Delete') { e.preventDefault(); e.stopPropagation(); doc.deleteObject(i); } },
+        onkeydown: (e: KeyboardEvent) => { if (e.key === 'F2') { e.preventDefault(); this.renameObjectPrompt(i); } else if (e.key === 'Delete') { e.preventDefault(); e.stopPropagation(); if (sel.has(o.id)) this.deletePickedObjects(); else doc.deleteObject(i); } },
       }, eye, dot, h('span', { class: 'obj-name' }, o.name || (objs.length > 1 ? `obj ${i + 1}` : 'Model')), ...badges, h('span', { class: 'obj-count' }, o.grid.count.toLocaleString()));
       rows.push(row);
     });
@@ -1385,7 +1386,7 @@ export class App {
       { label: 'Duplicate', action: () => this.doc.duplicateObject(i) },
       { label: 'Instance (linked copy)', shortcut: this.keymap.label('objInstance'), action: () => this.doc.instanceObject(i) },
       { label: 'Unlink copy', enabled: () => this.doc.objects[i]?.instanceOf !== undefined, action: () => this.doc.unlinkObject(i) },
-      { label: 'Delete', shortcut: 'Del', action: () => this.doc.deleteObject(i) },
+      { label: 'Delete', shortcut: 'Del', action: () => { if (this.ed.objSelection.has(this.doc.objects[i]?.id)) this.deletePickedObjects(); else this.doc.deleteObject(i); } },
       'sep',
       { label: 'Move up', enabled: () => i > 0, action: () => this.doc.moveObject(i, i - 1) },
       { label: 'Move down', enabled: () => i < n - 1, action: () => this.doc.moveObject(i, i + 1) },
@@ -2548,6 +2549,14 @@ export class App {
     ), true);
   }
 
+  /** Delete every picked object (or the active one), as one undo step. */
+  private deletePickedObjects() {
+    this.doc.deleteObjects(this.ed.pickedIds());
+    this.ed.objSelection = new Set();
+    this.doc.emit('objects');
+    this.ed.onChange();
+  }
+
   private async about() {
     const v = await this.api.version();
     modal<void>('About', () => h('div', { class: 'modal-body' },
@@ -2959,7 +2968,7 @@ export class App {
       mirrorX: () => ed.toggleMirror(0), mirrorY: () => ed.toggleMirror(1), mirrorZ: () => ed.toggleMirror(2),
       colorPrev: () => ed.setColor(ed.color - 1), colorNext: () => ed.setColor(ed.color + 1),
       frame: () => this.frame(), zoomIn: () => cam.zoomBy(0.85), zoomOut: () => cam.zoomBy(1 / 0.85),
-      panLeft: () => cam.panBy(-60, 0), panRight: () => cam.panBy(60, 0), panUp: () => cam.panBy(0, -60), panDown: () => cam.panBy(0, 60),
+      panLeft: () => cam.panBy(60, 0), panRight: () => cam.panBy(-60, 0), panUp: () => cam.panBy(0, 60), panDown: () => cam.panBy(0, -60),
       viewFront: () => cam.view('front'), viewBack: () => cam.view('back'), viewRight: () => cam.view('right'), viewLeft: () => cam.view('left'),
       viewTop: () => cam.view('top'), viewBottom: () => cam.view('bottom'), viewIso: () => cam.view('iso'), ortho: () => this.toggleOrtho(),
       grid: () => this.toggleGrid(), mode: () => this.setMode(this.mode === 'model' ? 'render' : 'model'),

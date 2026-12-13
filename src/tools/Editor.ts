@@ -160,7 +160,7 @@ export class Editor {
     }
     if (this.tool === 'select') { this.onHint('Drag a box · pull for depth · click · Shift: add · Alt+Shift: remove'); return; }
     if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour'); return; }
-    if (this.tool === 'object') { this.onHint(this.stampMode ? 'Click a surface to place a linked copy of the active object · P: stop stamping' : 'Click an object to edit it · drag to move or drag a box · Shift: add · arrows/PgUp/PgDn: nudge · P: stamp · Tab: back'); return; }
+    if (this.tool === 'object') { this.onHint(this.stampMode ? 'Click a surface to place a linked copy of the active object · P: stop stamping' : 'Click an object to edit it · drag to move or drag a box · Shift/Ctrl+click: pick several · arrows/PgUp/PgDn: nudge · P: stamp · Tab: back'); return; }
     const verb = { add: 'attach', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
       voxel: `Click or drag to ${verb}`,
@@ -508,11 +508,13 @@ export class Editor {
     const i = this.vp.pickObject(e.clientX, e.clientY);
     if (i < 0) {
       // drag a box over empty space to pick several objects
-      this.op = { kind: 'objBox', x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, add: e.shiftKey };
+      this.op = { kind: 'objBox', x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY, add: e.shiftKey || e.ctrlKey || e.metaKey };
       return;
     }
     const o = this.doc.objects[i];
-    if (e.shiftKey && this.objSelection.size) {
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      // add to / remove from the picked objects (the active one counts as picked)
+      if (!this.objSelection.size) this.objSelection.add(this.doc.activeObject.id);
       if (this.objSelection.has(o.id) && this.objSelection.size > 1) this.objSelection.delete(o.id); else this.objSelection.add(o.id);
     } else if (!this.objSelection.has(o.id)) {
       this.objSelection = new Set([o.id]);
@@ -572,7 +574,8 @@ export class Editor {
             const k = key(...h.pos);
             if (!op.visited.has(k)) { op.visited.add(k); this.apply(h.pos); }
           }
-          this.updateHover(e);
+          // keep the outline on the cell under the mouse while painting
+          this.vp.setCursor(h?.voxel ? h.pos : null, ACTION_COLOR.paint);
           break;
         }
         const c = this.cellOnLayer(e, op.axis, op.layer);

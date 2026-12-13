@@ -34,6 +34,22 @@ export class Viewport {
   private objGrid = new Map<number, VoxelGrid>();
   /** live offset while dragging objects around */
   private objOffset = new Map<number, Vec3>();
+  private headlight = new THREE.DirectionalLight(0xffffff, 0.55);
+  private aimHeadlight() {
+    const c = this.cam.camera.position, t = this.cam.target;
+    // a little above and to the left of the eye, like a lamp on your shoulder
+    const up = new THREE.Vector3().setFromMatrixColumn(this.cam.camera.matrixWorld, 1);
+    const right = new THREE.Vector3().setFromMatrixColumn(this.cam.camera.matrixWorld, 0);
+    const d = c.distanceTo(t) * 0.3;
+    this.headlight.position.copy(c).addScaledVector(up, d).addScaledVector(right, -d);
+    this.headlight.target.position.copy(t);
+  }
+  /** blue boxes over the picked objects in object mode */
+  private hlIds: number[] = [];
+  private hlGroup = new THREE.Group();
+  private hlGeo = (() => { const g = new THREE.BoxGeometry(1, 1, 1); g.translate(0.5, 0.5, 0.5); return g; })();
+  private hlFill = new THREE.MeshBasicMaterial({ color: 0x4f8fff, transparent: true, opacity: 0.18, depthWrite: false });
+  private hlLine = new THREE.LineBasicMaterial({ color: 0x7fb0ff, depthTest: false, transparent: true, opacity: 0.95 });
   private onion: THREE.Mesh;
   private onionMat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.22, depthWrite: false });
   private refs = new THREE.Group();
@@ -81,7 +97,7 @@ export class Viewport {
       return b ? new THREE.Vector3((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2) : null;
     };
 
-    const hemi = new THREE.HemisphereLight(0xffffff, 0x50545e, 0.95);
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x9aa0ab, 0.95);
     this.scene.add(hemi);
     const sun = new THREE.DirectionalLight(0xffffff, 2.1);
     sun.position.set(0.35, 1, 0.55);
@@ -109,9 +125,9 @@ export class Viewport {
           }`);
       };
     }
-    const fill = new THREE.DirectionalLight(0xffffff, 0.35);
-    fill.position.set(-0.6, 0.3, -0.8);
-    this.scene.add(fill);
+    // soft light from the camera, so the side you look at (even the bottom) never goes black
+    this.headlight.intensity = 0.55;
+    this.scene.add(this.headlight, this.headlight.target);
 
     this.scene.add(this.grid);
     this.scene.add(this.refs);
@@ -163,6 +179,7 @@ export class Viewport {
     this.previewEdges.renderOrder = 11;
     this.previewEdges.visible = false;
     this.scene.add(this.previewEdges);
+    this.scene.add(this.hlGroup);
 
     for (let a = 0; a < 3; a++) {
       const m = new THREE.Mesh(
@@ -320,6 +337,7 @@ export class Viewport {
       for (const list of m.values()) for (const x of list) x.position.set(o[0], o[1], o[2]);
     }
     if (!ids) this.objOffset.clear();
+    this.updateObjectHighlight();
     this.requestRender();
   }
 
@@ -423,6 +441,25 @@ export class Viewport {
       this.cursor.visible = true;
       this.cursor.position.set(pos[0] + 0.5, pos[1] + 0.5, pos[2] + 0.5);
       (this.cursor.material as THREE.LineBasicMaterial).color.setHex(color);
+    }
+    this.requestRender();
+  }
+
+  /** Highlight these objects (ids) with a blue box; empty clears. */
+  setObjectHighlight(ids: number[]) { this.hlIds = ids; this.updateObjectHighlight(); }
+  updateObjectHighlight() {
+    for (const c of [...this.hlGroup.children]) { this.hlGroup.remove(c); if (c instanceof THREE.LineSegments) c.geometry.dispose(); }
+    for (const id of this.hlIds) {
+      const o = this.doc.objects.find((x) => x.id === id);
+      const b = o && this.doc.isShown(o) ? o.grid.bounds() : null;
+      if (!b) continue;
+      const off = this.objOffset.get(id) ?? [0, 0, 0];
+      const pos = new THREE.Vector3(b.min[0] + off[0] - 0.02, b.min[1] + off[1] - 0.02, b.min[2] + off[2] - 0.02);
+      const size = new THREE.Vector3(b.max[0] - b.min[0] + 1.04, b.max[1] - b.min[1] + 1.04, b.max[2] - b.min[2] + 1.04);
+      const fill = new THREE.Mesh(this.hlGeo, this.hlFill);
+      const edge = new THREE.LineSegments(new THREE.EdgesGeometry(this.hlGeo), this.hlLine);
+      for (const m of [fill, edge]) { m.position.copy(pos); m.scale.copy(size); this.hlGroup.add(m); }
+      fill.renderOrder = 5; edge.renderOrder = 10;
     }
     this.requestRender();
   }
@@ -532,6 +569,7 @@ export class Viewport {
     this.syncMeshes();
     this.cam.update();
     this.needsRender = false;
+    this.aimHeadlight();
     this.renderer.render(this.scene, this.cam.camera);
   }
 
@@ -544,6 +582,7 @@ export class Viewport {
     if (this.cam.update()) { this.needsRender = true; this.onCameraChange(); }
     if (!this.needsRender) return;
     this.needsRender = false;
+    this.aimHeadlight();
     this.renderer.render(this.scene, this.cam.camera);
   }
 

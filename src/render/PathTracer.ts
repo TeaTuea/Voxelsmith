@@ -297,7 +297,7 @@ void main() {
       ro = p + rd * 1e-3; inside = v; inCloud = true;
       continue;
     }
-    if (type == 3) { L += T * albedo * m.w; break; }
+    if (type == 3) { L += T * albedo * m.w * 4.0; break; } // 4x: power 2 (the default) reads as a clear glow in daylight
     // partly-metal and partly-clear materials pick one behaviour per sample
     if (type == 1 && rnd() > m2.y) type = 4;
     if (type == 2 && rnd() > m2.z) type = 0;
