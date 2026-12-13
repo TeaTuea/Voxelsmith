@@ -164,7 +164,7 @@ export class Editor {
     const verb = { add: 'attach', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
       voxel: `Click or drag to ${verb}`,
-      box: `Drag the base, then move up and click · Shift: flat`,
+      box: `Drag a rectangle to ${verb} · hold Shift on release to pull up a height`,
       line: `Drag or click two points`,
       face: this.action === 'paint' ? 'Click a face to paint it' : `Click a face · drag for more layers`,
       circle: `Drag out the radius, then move up and click · Shift: flat · H: hollow`,
@@ -802,11 +802,12 @@ export class Editor {
     }
   }
 
-  /** Rectangle done: now move the mouse to pull it up, click to place (Shift: place it flat now). */
+  /** Rectangle done: drawing places it flat right away (Shift: pull it up for height, then click).
+   *  Box select keeps the pull-for-depth step by default. */
   private finishRect(shift: boolean) {
     const op = this.op;
     if (op?.kind !== 'box') return;
-    if (shift) { this.commitBox(); return; }
+    if (op.select ? shift : !shift) { this.commitBox(); return; }
     op.phase = 'height';
     op.clickMode = false;
     op.origin = new THREE.Vector3((op.a[0] + op.b[0]) / 2 + 0.5, (op.a[1] + op.b[1]) / 2 + 0.5, (op.a[2] + op.b[2]) / 2 + 0.5);
