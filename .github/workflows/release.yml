@@ -30,10 +30,8 @@ jobs:
             cmd: npx electron-builder --linux AppImage --publish never
             files: release/*.AppImage
           - os: windows-latest
-            cmd: npx electron-builder --win nsis zip --publish never
-            files: |
-              release/*.exe
-              release/*.zip
+            cmd: npx electron-builder --win nsis --publish never
+            files: release/*.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4

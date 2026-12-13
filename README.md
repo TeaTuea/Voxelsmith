@@ -5,7 +5,7 @@ A voxel editor for Windows 10/11 and Linux.
 ## Download
 Go to **[Releases](https://github.com/TeaTuea/Voxelsmith/releases/latest)** and pick your system:
 
-- **Windows:** download `Voxelsmith-Setup-….exe` and run it to install. (Or get the `.zip`, unzip it and open `Voxelsmith.exe`, no install needed.)
+- **Windows:** download `Voxelsmith-Setup-….exe` and run it to install.
 - **Linux:** download `Voxelsmith-….AppImage`, right-click it -> Properties -> allow running as a program, then double-click it.
 
 Windows may warn "Windows protected your PC" because the app isn't signed. Click **More info -> Run anyway**.
