@@ -342,3 +342,41 @@ body.render-mode .nav-btn, body.render-mode .vbar.top { }
 .obj-eye.off { opacity: .35; }
 .obj-name { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .obj-count { font-size: 10px; opacity: .55; }
+
+/* objects: multi-select, groups, layers, badges */
+.obj-row.sel { background: rgba(91, 143, 217, .32); }
+.obj-row.dim .obj-name { opacity: .45; }
+.obj-row.in-group { padding-left: 16px; }
+.grp-row { font-weight: 600; }
+.grp-row svg { width: 14px; height: 14px; opacity: .8; flex: none; }
+.grp-toggle { font-size: 11px; }
+.layer-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; opacity: .9; }
+.obj-badge { display: inline-flex; align-items: center; opacity: .75; flex: none; }
+.obj-badge svg { width: 13px; height: 13px; }
+.obj-badge.txt { font-size: 10px; }
+.obj-eye svg { width: 13px; height: 13px; }
+.layer-list { max-height: 24vh; }
+
+/* locked palette colours */
+.sw.locked { background-image: repeating-linear-gradient(45deg, rgba(0,0,0,.55) 0 2px, transparent 2px 5px) !important; }
+
+/* animation */
+.anim { display: flex; flex-direction: column; gap: 4px; padding: 4px; }
+.anim-bar { display: flex; align-items: center; gap: 3px; flex-wrap: wrap; }
+.anim-bar .icon-btn { width: 24px; height: 24px; padding: 0; display: inline-flex; align-items: center; justify-content: center; }
+.anim-bar .icon-btn.on { background: var(--on); color: #fff; }
+.anim-bar .icon-btn svg { width: 14px; height: 14px; }
+.anim-bar button:not(.icon-btn) { height: 22px; padding: 0 6px; font-size: 11px; }
+.anim .fps { width: 42px; height: 22px; padding: 1px 3px; }
+.fps-l { font-size: 11px; opacity: .7; }
+.frame-strip { display: flex; flex-wrap: wrap; gap: 2px; }
+.frame-chip { min-width: 22px; height: 20px; padding: 0 4px; font-size: 11px; }
+.frame-chip.on { background: var(--on); color: #fff; }
+.chk { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; cursor: pointer; }
+
+/* generate / image dialogs */
+.gen-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+.xyz { display: flex; gap: 4px; }
+.xyz input { width: 60px; }
+.dp-head.many .dp-title { position: static; transform: none; margin-left: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.dp-head.many .dp-actions { flex: none; }

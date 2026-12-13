@@ -59,6 +59,8 @@ export class VoxelGrid {
   chunks = new Map<string, Chunk>();
   /** chunk keys whose mesh needs rebuilding */
   dirty = new Set<string>();
+  /** bumps on every change (lets copies such as instances know to refresh) */
+  rev = 0;
   private _count = 0;
   private boundsCache: Box | null = null;
   private boundsValid = false;
@@ -92,6 +94,7 @@ export class VoxelGrid {
     const old = c.data[i];
     if (old === v) return old;
     c.data[i] = v;
+    this.rev++;
     if (old === 0) { c.count++; this._count++; }
     else if (v === 0) { c.count--; this._count--; }
     c.boundsDirty = true;

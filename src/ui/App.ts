@@ -1,5 +1,5 @@
 import type { Api } from '../../electron/preload';
-import { VoxDocument } from '../core/Document';
+import { VoxDocument, sceneForSave, type CamState, type Layer } from '../core/Document';
 import { PALETTE_PRESETS } from '../core/PalettePresets';
 import { defaultPalette, luminance, Palette, rgbToHsv, toHex } from '../core/Palette';
 import { VoxelGrid, type Vec3 } from '../core/VoxelGrid';
@@ -8,6 +8,8 @@ import { DEFAULT_EXPORT, exportGLB, exportOBJ, exportPLY, type MeshExportOptions
 import { isProject, readProject, writeProject } from '../io/native';
 import { detectFormat, exportPalette, importPalette, PALETTE_FORMATS, type PaletteFormat } from '../io/palette-io';
 import { readVox, writeVox, writeVoxScene, type VoxObject, type VoxLayer } from '../io/vox';
+import { slicesPNG, smoothOBJ, writeQB, writeSchematic, writeXRAW } from '../io/extra-export';
+import * as GEN from '../core/Generators';
 import type { MousePreset } from '../render/OrbitCamera';
 import { Viewport } from '../render/Viewport';
 import { PathTracer } from '../render/PathTracer';
@@ -61,7 +63,7 @@ export class App {
   // DOM refs
   private el = {} as Record<string, HTMLElement>;
   dock = new Dock({
-    cols: { pal: ['palette', 'colour'], tools: ['tools', 'material'], edit: ['edit', 'light', 'output'], right: ['projects', 'objects', 'history'] },
+    cols: { pal: ['palette', 'colour'], tools: ['tools', 'material'], edit: ['edit', 'anim', 'light', 'output'], right: ['projects', 'objects', 'layers', 'history'] },
     collapsed: [],
     widths: { pal: 196, tools: 128, edit: 150, right: 210 },
   });
@@ -253,7 +255,7 @@ export class App {
 
     // ---- tools (narrow column)
     const brush = this.tiles<Brush>(
-      [['voxel', 'Voxel', ICONS.voxel, this.keymap.label('brushVoxel')], ['box', 'Box', ICONS.box, this.keymap.label('brushBox')], ['line', 'Line', ICONS.line, this.keymap.label('brushLine')], ['face', 'Face', ICONS.face, this.keymap.label('brushFace')], ['fill', 'Fill', ICONS.fill, this.keymap.label('brushFill')], ['circle', 'Circle / cylinder', ICONS.circle, this.keymap.label('brushCircle')], ['sphere', 'Sphere', ICONS.sphere, this.keymap.label('brushSphere')]],
+      [['voxel', 'Voxel', ICONS.voxel, this.keymap.label('brushVoxel')], ['box', 'Box', ICONS.box, this.keymap.label('brushBox')], ['line', 'Line', ICONS.line, this.keymap.label('brushLine')], ['face', 'Face', ICONS.face, this.keymap.label('brushFace')], ['fill', 'Fill', ICONS.fill, this.keymap.label('brushFill')], ['circle', 'Circle / cylinder', ICONS.circle, this.keymap.label('brushCircle')], ['sphere', 'Sphere', ICONS.sphere, this.keymap.label('brushSphere')], ['pattern', 'Pattern (stamps what you copied)', ICONS.pattern, this.keymap.label('brushPattern')]],
       () => (this.ed.tool === 'brush' ? this.ed.brush : null), (v) => this.ed.setBrush(v), 'icons',
     );
     const hollowBtn = h('button', { 'data-v': 'hollow', title: `Hollow circles, cylinders and spheres  (${this.keymap.label('hollow')})`, onclick: () => this.ed.toggleHollow() }, icon(ICONS.hollow), h('span', null, 'Hollow'));
@@ -261,8 +263,8 @@ export class App {
     const modeBtns = (['add', 'erase', 'paint'] as Action[]).map((a) =>
       h('button', { 'data-v': a, title: `${{ add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]}  (${this.keymap.label({ add: 'attach', erase: 'erase', paint: 'paint' }[a])})`, onclick: () => this.ed.setAction(a) },
         { add: 'Attach', erase: 'Erase', paint: 'Paint' }[a]));
-    const other = this.tiles<'select' | 'pick'>(
-      [['select', 'Select', ICONS.select, this.keymap.label('select')], ['pick', 'Pick colour', ICONS.pick, 'Alt+click']],
+    const other = this.tiles<'select' | 'pick' | 'object'>(
+      [['select', 'Select', ICONS.select, this.keymap.label('select')], ['pick', 'Pick colour', ICONS.pick, 'Alt+click'], ['object', 'Object mode: click and drag whole objects', ICONS.world, this.keymap.label('objectMode')]],
       () => (this.ed.tool === 'brush' ? null : this.ed.tool), (v) => this.ed.setTool(v), 'icons',
     );
     const ib2 = (ico: string, title: string, fn: () => void) => h('button', { title, onclick: fn }, icon(ico));
@@ -360,9 +362,21 @@ export class App {
       actions: [
         h('button', { class: 'icon-btn', title: 'New object', onclick: () => this.doc.addObject() }, icon(ICONS.add)),
         h('button', { class: 'icon-btn', title: 'Duplicate object', onclick: () => this.doc.duplicateObject() }, icon(ICONS.dup)),
+        h('button', { class: 'icon-btn', title: 'Instance: linked copy that changes with the original', onclick: () => this.doc.instanceObject() }, icon(ICONS.link)),
         h('button', { class: 'icon-btn', title: 'Delete object', onclick: () => this.doc.deleteObject() }, icon(ICONS.trash)),
       ],
     });
+
+    // ---- layers
+    this.el.layerList = h('div', { class: 'obj-list layer-list', role: 'list' });
+    D.add({
+      id: 'layers', title: 'Layers', mode: 'model', body: this.el.layerList,
+      actions: [h('button', { class: 'icon-btn', title: 'New layer', onclick: () => { this.doc.currentLayer = this.doc.addLayer(); this.renderLayers(); } }, icon(ICONS.add))],
+    });
+
+    // ---- animation
+    this.el.anim = h('div', { class: 'anim' });
+    D.add({ id: 'anim', title: 'Animation', mode: 'model', body: this.el.anim });
 
     // ---- history
     this.el.history = h('div', { class: 'history', role: 'list' });
@@ -810,7 +824,7 @@ export class App {
     if (q.has('voxels') || q.has('bounds') || q.has('history')) { this.vp.updateBounds(); this.renderSize(); }
     if (q.has('voxels') || q.has('selection')) this.vp.updateSelection();
     if (q.has('history')) { this.renderHistory(); this.renderTitle(); }
-    if (q.has('objects') || q.has('file') || q.has('voxels')) this.renderObjects();
+    if (q.has('objects') || q.has('file') || q.has('voxels')) { this.renderObjects(); this.renderLayers(); this.renderAnim(); }
     if (q.has('objects')) { this.ptVoxDirty = true; this.renderStatus(); this.vp.updateBounds(); this.renderSize(); this.vp.updateSelection(); if (this.mode === 'render') this.syncTracer(); }
     if (q.has('file')) this.renderTitle();
     if (q.has('editor') || q.has('palette') || q.has('selection') || q.has('materials')) this.renderEditorState();
@@ -819,22 +833,393 @@ export class App {
     if (this.mode === 'render' && (q.has('voxels') || q.has('palette') || q.has('materials') || q.has('render') || q.has('file'))) this.syncTracer();
   }
 
+  private collapsedGroups = new Set<string>();
   private renderObjects() {
     const list = this.el.objList;
     if (!list) return;
-    const objs = this.doc.objects, act = this.doc.active;
-    list.replaceChildren(...objs.map((o, i) => {
-      const eye = h('button', { class: 'obj-eye' + (o.visible ? '' : ' off'), title: o.visible ? 'Hide' : 'Show', onclick: (e: Event) => { e.stopPropagation(); this.doc.setVisible(i, !o.visible); } }, o.visible ? '●' : '○');
+    const doc = this.doc, objs = doc.objects, act = doc.active, sel = this.ed.objSelection;
+    for (const id of [...sel]) if (!objs.some((o) => o.id === id)) sel.delete(id);
+    const rows: HTMLElement[] = [];
+    // each group shows once, where its first part is, with all its parts under it
+    const order: number[] = [];
+    const done = new Set<string>();
+    objs.forEach((o, i) => {
+      const g = o.group ?? '';
+      if (!g) { order.push(i); return; }
+      if (done.has(g)) return;
+      done.add(g);
+      order.push(-1 - i);
+      objs.forEach((p, k) => { if ((p.group ?? '') === g) order.push(k); });
+    });
+    order.forEach((i) => {
+      if (i < 0) { rows.push(this.groupRow(objs[-1 - i].group!)); return; }
+      const o = objs[i];
+      const g = o.group ?? '';
+      if (g && this.collapsedGroups.has(g)) return;
+      const shown = doc.isShown(o), locked = doc.isLocked(o);
+      const eye = h('button', { class: 'obj-eye' + (o.visible ? '' : ' off'), title: o.visible ? 'Hide' : 'Show', onclick: (e: Event) => { e.stopPropagation(); doc.setVisible(i, !o.visible); } }, o.visible ? '●' : '○');
+      const lay = doc.layer(o.layer);
+      const badges: HTMLElement[] = [];
+      if (o.instanceOf !== undefined) badges.push(h('span', { class: 'obj-badge', title: `Linked copy of "${objs.find((x) => x.id === o.instanceOf)?.name ?? '?'}": edits change both` }, icon(ICONS.link)));
+      if (o.frames) badges.push(h('span', { class: 'obj-badge txt', title: `${o.frames.length} animation frames` }, `${o.frames.length}f`));
+      if (locked) badges.push(h('span', { class: 'obj-badge', title: 'Layer is locked' }, icon(ICONS.lock)));
+      const dot = h('span', { class: 'layer-dot', title: `Layer: ${lay?.attrs._name ?? o.layer ?? 0}`, style: `background: rgb(${(lay?.attrs._color ?? '150 150 150').split(' ').join(',')})` });
       const row = h('div', {
-        class: 'obj-row' + (i === act ? ' on' : ''), role: 'listitem', tabindex: '0',
-        title: `${o.grid.count.toLocaleString()} voxels · double-click to rename`,
-        onclick: () => this.doc.setActive(i),
+        class: 'obj-row' + (i === act ? ' on' : '') + (sel.has(o.id) && i !== act ? ' sel' : '') + (shown ? '' : ' dim') + (g ? ' in-group' : ''), role: 'listitem', tabindex: '0',
+        title: `${o.grid.count.toLocaleString()} voxels · double-click to rename · Ctrl/Shift+click: select several`,
+        onclick: (e: MouseEvent) => {
+          if (e.ctrlKey || e.metaKey || e.shiftKey) {
+            if (!sel.size) sel.add(doc.activeObject.id);
+            if (sel.has(o.id) && sel.size > 1) sel.delete(o.id); else sel.add(o.id);
+            this.renderObjects();
+            return;
+          }
+          this.ed.objSelection = new Set([o.id]);
+          if (i === act) this.renderObjects(); else doc.setActive(i);
+        },
         ondblclick: () => this.renameObjectPrompt(i),
-        oncontextmenu: (e: MouseEvent) => { e.preventDefault(); this.doc.setActive(i); this.objectMenu(e, i); },
-        onkeydown: (e: KeyboardEvent) => { if (e.key === 'F2') { e.preventDefault(); this.renameObjectPrompt(i); } else if (e.key === 'Delete') { e.preventDefault(); e.stopPropagation(); this.doc.deleteObject(i); } },
-      }, eye, h('span', { class: 'obj-name' }, o.name || (objs.length > 1 ? `obj ${i + 1}` : 'Model')), h('span', { class: 'obj-count' }, o.grid.count.toLocaleString()));
-      return row;
+        oncontextmenu: (e: MouseEvent) => { e.preventDefault(); if (!sel.has(o.id)) { this.ed.objSelection = new Set([o.id]); } doc.setActive(i); this.objectMenu(e, i); },
+        onkeydown: (e: KeyboardEvent) => { if (e.key === 'F2') { e.preventDefault(); this.renameObjectPrompt(i); } else if (e.key === 'Delete') { e.preventDefault(); e.stopPropagation(); doc.deleteObject(i); } },
+      }, eye, dot, h('span', { class: 'obj-name' }, o.name || (objs.length > 1 ? `obj ${i + 1}` : 'Model')), ...badges, h('span', { class: 'obj-count' }, o.grid.count.toLocaleString()));
+      rows.push(row);
+    });
+    list.replaceChildren(...rows);
+    // keep the part being edited in view
+    if (this.lastActiveShown !== doc.activeObject.id) {
+      this.lastActiveShown = doc.activeObject.id;
+      (list.querySelector('.obj-row.on') as HTMLElement | null)?.scrollIntoView({ block: 'nearest' });
+    }
+  }
+  private lastActiveShown = -1;
+
+  private groupRow(g: string) {
+    const doc = this.doc;
+    const members = doc.objects.filter((o) => (o.group ?? '') === g);
+    const anyVisible = members.some((o) => o.visible);
+    const open = !this.collapsedGroups.has(g);
+    const selectAll = () => {
+      this.ed.objSelection = new Set(members.map((o) => o.id));
+      const first = doc.objects.indexOf(members[0]);
+      if (members.includes(doc.activeObject)) this.renderObjects(); else doc.setActive(first);
+    };
+    return h('div', {
+      class: 'obj-row grp-row', title: 'Click: select the whole group · double-click: rename',
+      onclick: selectAll,
+      ondblclick: async () => { const n = await promptText('Rename group', g, 'Rename'); if (n && n.trim() && n.trim() !== g) doc.setGroup(members.map((o) => o.id), n.trim()); },
+      oncontextmenu: (e: MouseEvent) => {
+        e.preventDefault();
+        selectAll();
+        showMenu([
+          { label: 'Ungroup', action: () => doc.setGroup(members.map((o) => o.id), undefined) },
+          { label: anyVisible ? 'Hide group' : 'Show group', action: () => members.forEach((o) => doc.setVisible(doc.objects.indexOf(o), !anyVisible)) },
+          { label: 'Duplicate group', action: () => this.duplicateGroup(g) },
+        ], e.clientX, e.clientY);
+      },
+    },
+    h('button', { class: 'obj-eye grp-toggle', title: open ? 'Collapse' : 'Expand', onclick: (e: Event) => { e.stopPropagation(); if (open) this.collapsedGroups.add(g); else this.collapsedGroups.delete(g); this.renderObjects(); } }, open ? '▾' : '▸'),
+    h('button', { class: 'obj-eye' + (anyVisible ? '' : ' off'), title: anyVisible ? 'Hide group' : 'Show group', onclick: (e: Event) => { e.stopPropagation(); members.forEach((o) => doc.setVisible(doc.objects.indexOf(o), !anyVisible)); } }, anyVisible ? '●' : '○'),
+    icon(ICONS.grp),
+    h('span', { class: 'obj-name' }, g),
+    h('span', { class: 'obj-count' }, String(members.length)));
+  }
+
+  private duplicateGroup(g: string) {
+    const doc = this.doc;
+    const members = doc.objects.filter((o) => (o.group ?? '') === g);
+    const name = doc.uniqueName(g);
+    const before = doc.objects.length;
+    for (const o of members) doc.duplicateObject(doc.objects.indexOf(o));
+    const made = doc.objects.slice().filter((o) => !members.includes(o) && o.group === g).slice(-(doc.objects.length - before));
+    doc.setGroup(made.map((o) => o.id), name);
+  }
+
+  private selectedObjectIds() {
+    const sel = this.ed.objSelection;
+    return sel.size ? [...sel] : [this.doc.activeObject.id];
+  }
+
+  private async groupPrompt() {
+    const ids = this.selectedObjectIds();
+    const cur = this.doc.activeObject.group;
+    const n = await promptText(ids.length > 1 ? `Group ${ids.length} objects` : 'Put object in group', cur ?? 'group', 'Group');
+    if (n !== null && n.trim()) this.doc.setGroup(ids, n.trim());
+  }
+
+  private renderLayers() {
+    const list = this.el.layerList;
+    if (!list) return;
+    const doc = this.doc;
+    list.replaceChildren(...doc.layers.map((l) => {
+      const hidden = doc.layerHidden(l.id), locked = doc.layerLocked(l.id);
+      const n = doc.objects.filter((o) => (o.layer ?? 0) === l.id).length;
+      return h('div', {
+        class: 'obj-row' + (l.id === doc.currentLayer ? ' on' : '') + (hidden ? ' dim' : ''),
+        title: 'Click: new objects go on this layer · double-click: rename · right-click: more',
+        onclick: () => { doc.currentLayer = l.id; this.renderLayers(); },
+        ondblclick: async () => { const t = await promptText('Rename layer', l.attrs._name ?? String(l.id), 'Rename'); if (t !== null) doc.renameLayer(l.id, t.trim()); },
+        oncontextmenu: (e: MouseEvent) => {
+          e.preventDefault();
+          showMenu([
+            { label: 'Move selected objects here', action: () => doc.setObjectsLayer(this.selectedObjectIds(), l.id) },
+            { label: 'Select objects on this layer', enabled: () => n > 0, action: () => { const m = doc.objects.filter((o) => (o.layer ?? 0) === l.id); this.ed.objSelection = new Set(m.map((o) => o.id)); doc.setActive(doc.objects.indexOf(m[0])); } },
+            'sep',
+            { label: hidden ? 'Show layer' : 'Hide layer', action: () => doc.setLayerHidden(l.id, !hidden) },
+            { label: locked ? 'Unlock layer' : 'Lock layer', action: () => doc.setLayerLocked(l.id, !locked) },
+          ], e.clientX, e.clientY);
+        },
+      },
+      h('button', { class: 'obj-eye' + (hidden ? ' off' : ''), title: hidden ? 'Show layer' : 'Hide layer', onclick: (e: Event) => { e.stopPropagation(); doc.setLayerHidden(l.id, !hidden); } }, hidden ? '○' : '●'),
+      h('button', { class: 'obj-eye' + (locked ? '' : ' off'), title: locked ? 'Unlock layer' : 'Lock layer (no editing)', onclick: (e: Event) => { e.stopPropagation(); doc.setLayerLocked(l.id, !locked); } }, icon(locked ? ICONS.lock : ICONS.unlock)),
+      h('span', { class: 'layer-dot', style: `background: rgb(${(l.attrs._color ?? '150 150 150').split(' ').join(',')})` }),
+      h('span', { class: 'obj-name' }, l.attrs._name || String(l.id)),
+      h('span', { class: 'obj-count' }, n ? String(n) : ''));
     }));
+  }
+
+  // ---- animation
+  private playTimer = 0;
+  private fps = 8;
+  private onion = false;
+  private togglePlay() {
+    if (this.playTimer) { clearInterval(this.playTimer); this.playTimer = 0; this.renderAnim(); return; }
+    if (this.doc.frameCount < 2) { toast('Add frames first'); return; }
+    this.playTimer = window.setInterval(() => this.doc.setFrame((this.doc.frame + 1) % this.doc.frameCount), 1000 / this.fps);
+    this.renderAnim();
+  }
+  private renderAnim() {
+    const el = this.el.anim;
+    if (!el) return;
+    const doc = this.doc, n = doc.frameCount, f = doc.frame;
+    if (this.playTimer && n < 2) { clearInterval(this.playTimer); this.playTimer = 0; }
+    const btn = (ico: string, title: string, fn: () => void, on = false) => h('button', { class: 'icon-btn' + (on ? ' on' : ''), title, onclick: fn }, icon(ico));
+    const fps = h('input', { type: 'number', min: 1, max: 60, value: String(this.fps), class: 'fps', title: 'Frames per second' });
+    fps.addEventListener('change', () => { this.fps = Math.max(1, Math.min(60, +fps.value || 8)); if (this.playTimer) { this.togglePlay(); this.togglePlay(); } });
+    const strip = h('div', { class: 'frame-strip' }, ...Array.from({ length: n }, (_, i) =>
+      h('button', { class: 'frame-chip' + (i === f ? ' on' : ''), title: `Frame ${i + 1}`, onclick: () => doc.setFrame(i) }, String(i + 1))));
+    el.replaceChildren(
+      h('div', { class: 'anim-bar' },
+        btn(ICONS.left, `Previous frame (${this.keymap.label('framePrev')})`, () => doc.setFrame(f - 1 < 0 ? n - 1 : f - 1)),
+        btn(this.playTimer ? ICONS.stop : ICONS.play, `Play / stop (${this.keymap.label('play')})`, () => this.togglePlay(), !!this.playTimer),
+        btn(ICONS.right, `Next frame (${this.keymap.label('frameNext')})`, () => doc.setFrame((f + 1) % n)),
+        btn(ICONS.add, `Add frame: copy of this one (${this.keymap.label('frameAdd')})`, () => doc.addFrame()),
+        btn(ICONS.trash, 'Delete this frame', () => doc.deleteFrame()),
+        fps, h('span', { class: 'fps-l' }, 'fps'),
+      ),
+      strip,
+      h('div', { class: 'anim-bar' },
+        h('button', { title: 'Move frame earlier', disabled: f === 0 ? '' : null, onclick: () => doc.moveFrame(f, f - 1) }, '◂ Move'),
+        h('button', { title: 'Move frame later', disabled: f >= n - 1 ? '' : null, onclick: () => doc.moveFrame(f, f + 1) }, 'Move ▸'),
+        h('label', { class: 'chk', title: 'Show the previous frame faintly' }, (() => { const c = h('input', { type: 'checkbox' }) as HTMLInputElement; c.checked = this.onion; c.onchange = () => { this.onion = c.checked; this.updateOnion(); }; return c; })(), 'Onion'),
+      ),
+    );
+    this.updateOnion();
+  }
+  private updateOnion() {
+    const doc = this.doc, o = doc.activeObject;
+    if (!this.onion || !o?.frames || doc.frameCount < 2) { this.vp.setOnion(null); return; }
+    const prev = o.frames[(doc.frame - 1 + o.frames.length) % o.frames.length];
+    this.vp.setOnion(prev === o.grid ? null : prev);
+  }
+
+  // ---- cameras
+  private saveCamera(n: number) {
+    const c = this.vp.cam;
+    this.doc.cameras[n - 1] = { yaw: c.yaw, pitch: c.pitch, dist: c.dist, target: [c.target.x, c.target.y, c.target.z], ortho: c.orthographic };
+    this.doc.extraDirty = true;
+    this.renderTitle();
+    toast(`Camera ${n} saved`);
+  }
+  private loadCamera(n: number) {
+    const s = this.doc.cameras[n - 1];
+    if (!s) { toast(`Camera ${n} is empty: save it with ${this.keymap.label('camSave' + n)}`); return; }
+    const c = this.vp.cam;
+    c.finishAnimation();
+    c.yaw = s.yaw; c.pitch = s.pitch; c.dist = s.dist; c.target.set(s.target[0], s.target[1], s.target[2]);
+    this.setOrtho(s.ortho);
+    c.markChanged();
+  }
+
+  // ---- generate
+  private async generateDialog() {
+    type F = { k: string; label: string; def: number; min?: number; max?: number; step?: number };
+    const C = this.ed.color;
+    const ops: Record<string, { label: string; note: string; fields: F[]; newObj?: boolean }> = {
+      terrain: { label: 'Terrain', note: 'Hilly ground. Colours are palette numbers.', newObj: true, fields: [
+        { k: 'w', label: 'Width', def: 48, min: 1 }, { k: 'd', label: 'Depth', def: 48, min: 1 }, { k: 'h', label: 'Max height', def: 12, min: 1 },
+        { k: 'scale', label: 'Feature size', def: 16, min: 1 }, { k: 'seed', label: 'Seed', def: 1 },
+        { k: 'top', label: 'Top colour', def: C, min: 1, max: 255 }, { k: 'mid', label: 'Middle colour', def: C, min: 1, max: 255 }, { k: 'bottom', label: 'Bottom colour', def: C, min: 1, max: 255 }] },
+      scatter: { label: 'Scatter', note: 'Random voxels in the size box (or a 16³ box).', newObj: true, fields: [
+        { k: 'density', label: 'Density %', def: 10, min: 0, max: 100 }, { k: 'color', label: 'Colour', def: C, min: 1, max: 255 }, { k: 'seed', label: 'Seed', def: 1 }] },
+      smooth: { label: 'Smooth', note: 'Fills dents and removes lone bumps.', fields: [{ k: 'passes', label: 'Passes', def: 1, min: 1, max: 10 }] },
+      grow: { label: 'Grow', note: 'Adds a layer around the surface in the colour underneath.', fields: [{ k: 'times', label: 'Layers', def: 1, min: 1, max: 20 }] },
+      outline: { label: 'Outline', note: 'Adds a layer around the surface in one colour.', fields: [{ k: 'color', label: 'Colour', def: C, min: 1, max: 255 }, { k: 'times', label: 'Layers', def: 1, min: 1, max: 20 }] },
+      shrink: { label: 'Shrink', note: 'Peels layers off the surface.', fields: [{ k: 'times', label: 'Layers', def: 1, min: 1, max: 20 }] },
+      hollow: { label: 'Hollow', note: 'Removes the inside, keeps a shell.', fields: [{ k: 'thick', label: 'Wall thickness', def: 1, min: 1, max: 20 }] },
+      fillInside: { label: 'Fill inside', note: 'Fills empty space fully closed in by the model.', fields: [{ k: 'color', label: 'Colour', def: C, min: 1, max: 255 }] },
+      colorNoise: { label: 'Colour noise', note: 'Shifts colours to neighbouring swatches in the same palette row.', fields: [
+        { k: 'amount', label: 'Amount %', def: 30, min: 0, max: 100 }, { k: 'range', label: 'Range', def: 1, min: 1, max: 7 }, { k: 'seed', label: 'Seed', def: 1 }] },
+      weather: { label: 'Weather', note: 'Knocks random voxels off the surface for a worn look.', fields: [{ k: 'amount', label: 'Amount %', def: 25, min: 0, max: 100 }, { k: 'seed', label: 'Seed', def: 1 }] },
+    };
+    const saved = JSON.parse(localStorage.getItem('genOpts') || '{}') as { op?: string; v?: Record<string, number> };
+    const res = await modal<{ op: string; v: Record<string, number>; newObj: boolean }>('Generate', (close) => {
+      const sel = h('select', { autofocus: true }, ...Object.entries(ops).map(([k, o]) => h('option', { value: k }, o.label))) as HTMLSelectElement;
+      sel.value = saved.op && ops[saved.op] ? saved.op : 'smooth';
+      const box = h('div', { class: 'gen-fields' });
+      const note = h('p', { class: 'note' });
+      const newObj = h('input', { type: 'checkbox' }) as HTMLInputElement;
+      const newRow = h('label', { class: 'chk' }, newObj, 'Put it in a new object');
+      const where = h('p', { class: 'note' }, this.doc.selection.size ? `Works on the ${this.doc.selection.size.toLocaleString()} selected voxels.` : `Works on "${this.doc.activeObject.name || 'Model'}".`);
+      let inputs: Record<string, HTMLInputElement> = {};
+      const build = () => {
+        const o = ops[sel.value];
+        inputs = {};
+        box.replaceChildren(...o.fields.map((f) => {
+          const v = f.k === 'color' || f.k === 'top' || f.k === 'mid' || f.k === 'bottom' ? f.def : saved.v?.[f.k] ?? f.def;
+          const inp = h('input', { type: 'number', value: String(v), min: f.min ?? '', max: f.max ?? '', step: f.step ?? 1 }) as HTMLInputElement;
+          inputs[f.k] = inp;
+          return h('label', { class: 'field' }, f.label, inp);
+        }));
+        note.textContent = o.note;
+        newRow.style.display = o.newObj ? '' : 'none';
+        newObj.checked = !!o.newObj;
+        where.style.display = o.newObj ? 'none' : '';
+      };
+      sel.addEventListener('change', build);
+      build();
+      return h('div', { class: 'modal-body' },
+        h('label', { class: 'field' }, 'Tool', sel), note, box, newRow, where,
+        h('div', { class: 'modal-foot' },
+          h('button', { onclick: () => close(null) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => close({ op: sel.value, newObj: newObj.checked && !!ops[sel.value].newObj, v: Object.fromEntries(Object.entries(inputs).map(([k, i]) => [k, +i.value || 0])) }) }, 'Generate'),
+        ));
+    });
+    if (!res) return;
+    localStorage.setItem('genOpts', JSON.stringify(res));
+    this.runGenerator(res.op, res.v, res.newObj, ops[res.op].label);
+  }
+
+  runGenerator(op: string, v: Record<string, number>, newObj: boolean, label: string) {
+    const doc = this.doc, g = doc.grid;
+    const region: GEN.Region = doc.selection.size ? (x, y, z) => doc.selection.has(x + ',' + y + ',' + z) : null;
+    const clampC = (c: number) => Math.max(1, Math.min(255, Math.round(c)));
+    let ch: GEN.Change[] = [];
+    const repeat = (n: number, f: (grid: VoxelGrid) => GEN.Change[]) => {
+      // apply on a scratch copy so each layer builds on the last
+      const tmp = g.clone(), all = new Map<string, GEN.Change>();
+      for (let k = 0; k < Math.max(1, n); k++) for (const c of f(tmp)) { tmp.set(c[0], c[1], c[2], c[3]); all.set(c[0] + ',' + c[1] + ',' + c[2], c); }
+      return [...all.values()];
+    };
+    if (op === 'terrain') {
+      const w = Math.min(512, v.w), d = Math.min(512, v.d);
+      ch = GEN.terrain({ origin: [-Math.floor(w / 2), 0, -Math.floor(d / 2)], w, d, h: Math.min(256, v.h), scale: Math.max(1, v.scale), seed: v.seed, top: clampC(v.top), mid: clampC(v.mid), bottom: clampC(v.bottom) });
+    } else if (op === 'scatter') {
+      const b = doc.bounds.mode === 'manual' ? doc.bounds.box() : null;
+      const min = b ? b.min : [-8, 0, -8] as Vec3, max = b ? b.max : [7, 15, 7] as Vec3;
+      ch = GEN.scatter({ min, max, density: v.density / 100, color: clampC(v.color), seed: v.seed });
+    } else if (op === 'smooth') ch = GEN.smooth(g, region, Math.max(1, v.passes));
+    else if (op === 'grow') ch = repeat(v.times, (t) => GEN.grow(t, null));
+    else if (op === 'outline') ch = repeat(v.times, (t) => GEN.grow(t, null, clampC(v.color)));
+    else if (op === 'shrink') ch = repeat(v.times, (t) => GEN.shrink(t, region));
+    else if (op === 'hollow') ch = GEN.hollow(g, region, Math.max(1, v.thick));
+    else if (op === 'fillInside') ch = GEN.fillInside(g, clampC(v.color));
+    else if (op === 'colorNoise') ch = GEN.colorNoise(g, region, v.amount / 100, Math.max(1, v.range), v.seed);
+    else if (op === 'weather') ch = GEN.weather(g, region, v.amount / 100, v.seed);
+    if (!ch.length) { toast('Nothing to change'); return; }
+    if (newObj) {
+      const ng = new VoxelGrid();
+      for (const [x, y, z, c] of ch) if (c) ng.set(x, y, z, c);
+      doc.addObject(doc.uniqueName(label.toLowerCase()), ng);
+      toast(`${label}: ${ng.count.toLocaleString()} voxels`);
+      return;
+    }
+    if (this.ed.tool === 'object') this.ed.setTool('brush');
+    doc.begin(label);
+    let n = 0;
+    for (const [x, y, z, c] of ch) {
+      const cur = g.get(x, y, z);
+      if (cur && this.ed.lockedColors.has(cur)) continue;
+      if (doc.set(x, y, z, c)) n++;
+    }
+    doc.end();
+    toast(`${label}: ${n.toLocaleString()} voxels changed`);
+  }
+
+  // ---- images
+  private refImages: { mesh: import('three').Mesh; name: string }[] = [];
+  private async loadBitmap(title: string): Promise<{ bmp: ImageBitmap; name: string } | null> {
+    const f = await this.api.openFile([{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif'] }], title);
+    if (!f) return null;
+    try {
+      return { bmp: await createImageBitmap(new Blob([f.data as BlobPart])), name: f.name };
+    } catch (err) { this.error('Could not read the image', err); return null; }
+  }
+  private async addReferenceImage() {
+    const img = await this.loadBitmap('Reference image');
+    if (!img) return;
+    const b = this.doc.merged().bounds();
+    const res = await modal<{ plane: 'front' | 'side' | 'top'; width: number; opacity: number; at: Vec3 }>('Reference image', (close) => {
+      const plane = h('select', null, h('option', { value: 'front' }, 'Front (behind the model)'), h('option', { value: 'side' }, 'Side'), h('option', { value: 'top' }, 'Top (on the ground)')) as HTMLSelectElement;
+      const width = h('input', { type: 'number', min: 1, value: String(b ? Math.max(8, b.max[0] - b.min[0] + 1) : 32) }) as HTMLInputElement;
+      const op = h('input', { type: 'range', min: 5, max: 100, value: '50' }) as HTMLInputElement;
+      const xyz = [0, 1, 2].map((a) => h('input', { type: 'number', value: String(b ? [b.min[0], b.min[1], b.min[2] - 1][a] : 0), class: 'dim' }) as HTMLInputElement);
+      return h('div', { class: 'modal-body' },
+        h('p', { class: 'note' }, img.name),
+        h('label', { class: 'field' }, 'Plane', plane),
+        h('label', { class: 'field' }, 'Width in voxels', width),
+        h('label', { class: 'field' }, 'Opacity', op),
+        h('label', { class: 'field' }, 'Corner X Y Z', h('span', { class: 'xyz' }, ...xyz)),
+        h('div', { class: 'modal-foot' },
+          h('button', { onclick: () => close(null) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => close({ plane: plane.value as 'front', width: Math.max(1, +width.value || 32), opacity: +op.value / 100, at: xyz.map((i) => +i.value || 0) as Vec3 }) }, 'Add')));
+    });
+    if (!res) return;
+    const mesh = this.vp.addReference(img.bmp, res.plane, res.width, res.at, res.opacity);
+    this.refImages.push({ mesh, name: img.name });
+    toast('Reference image added (View menu to remove)');
+  }
+
+  private async importImage() {
+    const img = await this.loadBitmap('Import image as voxels');
+    if (!img) return;
+    const res = await modal<{ plane: 'front' | 'top'; size: number; height: number }>('Import image', (close) => {
+      const plane = h('select', null, h('option', { value: 'front' }, 'Standing up (front)'), h('option', { value: 'top' }, 'Lying flat (top)')) as HTMLSelectElement;
+      const size = h('input', { type: 'number', min: 1, max: 1024, value: String(Math.min(128, Math.max(img.bmp.width, img.bmp.height))) }) as HTMLInputElement;
+      const height = h('input', { type: 'number', min: 0, max: 256, value: '0', title: '0 = flat. Otherwise brighter pixels stand taller (height map).' }) as HTMLInputElement;
+      return h('div', { class: 'modal-body' },
+        h('p', { class: 'note' }, `${img.name} · ${img.bmp.width}×${img.bmp.height}. Colours snap to the palette; transparent pixels are skipped.`),
+        h('label', { class: 'field' }, 'Orientation', plane),
+        h('label', { class: 'field' }, 'Longest side (voxels)', size),
+        h('label', { class: 'field' }, 'Height map (0 = flat)', height),
+        h('div', { class: 'modal-foot' },
+          h('button', { onclick: () => close(null) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => close({ plane: plane.value as 'front', size: Math.max(1, Math.min(1024, +size.value || 64)), height: Math.max(0, Math.min(256, +height.value || 0)) }) }, 'Import')));
+    });
+    if (!res) return;
+    const k = res.size / Math.max(img.bmp.width, img.bmp.height);
+    const w = Math.max(1, Math.round(img.bmp.width * k)), hh = Math.max(1, Math.round(img.bmp.height * k));
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = hh;
+    const cx = cv.getContext('2d')!;
+    cx.imageSmoothingEnabled = k < 1;
+    cx.drawImage(img.bmp, 0, 0, w, hh);
+    const px = cx.getImageData(0, 0, w, hh).data;
+    const pal = this.doc.palette, cache = new Map<number, number>(), g = new VoxelGrid();
+    for (let y = 0; y < hh; y++) for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      if (px[i + 3] < 128) continue;
+      const rgb = (px[i] << 16) | (px[i + 1] << 8) | px[i + 2];
+      let c = cache.get(rgb);
+      if (c === undefined) { c = pal.nearest(rgb); cache.set(rgb, c); }
+      const tall = res.height > 0 ? 1 + Math.round(((px[i] * 0.3 + px[i + 1] * 0.59 + px[i + 2] * 0.11) / 255) * (res.height - 1)) : 1;
+      for (let t = 0; t < tall; t++) {
+        if (res.plane === 'front') g.set(x - Math.floor(w / 2), hh - 1 - y, -t, c);
+        else g.set(x - Math.floor(w / 2), t, y - Math.floor(hh / 2), c);
+      }
+    }
+    if (!g.count) { toast('Image is fully transparent'); return; }
+    this.doc.addObject(this.doc.uniqueName(img.name.replace(/\.[^.]+$/, '')), g);
+    this.frame();
+    toast(`Imported ${g.count.toLocaleString()} voxels`);
   }
 
   private async renameObjectPrompt(i: number) {
@@ -849,6 +1234,8 @@ export class App {
     showMenu([
       { label: 'Rename…', shortcut: 'F2', action: () => this.renameObjectPrompt(i) },
       { label: 'Duplicate', action: () => this.doc.duplicateObject(i) },
+      { label: 'Instance (linked copy)', shortcut: this.keymap.label('objInstance'), action: () => this.doc.instanceObject(i) },
+      { label: 'Unlink copy', enabled: () => this.doc.objects[i]?.instanceOf !== undefined, action: () => this.doc.unlinkObject(i) },
       { label: 'Delete', shortcut: 'Del', action: () => this.doc.deleteObject(i) },
       'sep',
       { label: 'Move up', enabled: () => i > 0, action: () => this.doc.moveObject(i, i - 1) },
@@ -857,6 +1244,10 @@ export class App {
       { label: 'New object', action: () => this.doc.addObject() },
       { label: 'Selection to new object', enabled: () => this.doc.selection.size > 0, action: () => this.selectionToObject() },
       { label: 'Merge all objects', enabled: () => n > 1, action: () => this.doc.mergeObjects() },
+      'sep',
+      { label: 'Group…', shortcut: this.keymap.label('objGroup'), action: () => this.groupPrompt() },
+      { label: 'Ungroup', enabled: () => !!this.doc.objects[i]?.group, action: () => this.doc.setGroup(this.selectedObjectIds(), undefined) },
+      { label: 'Move to layer', submenu: () => this.doc.layers.map((l) => ({ label: l.attrs._name || String(l.id), checked: () => (this.doc.objects[i]?.layer ?? 0) === l.id, action: () => this.doc.setObjectsLayer(this.selectedObjectIds(), l.id) })) },
     ], e.clientX, e.clientY);
   }
 
@@ -879,7 +1270,7 @@ export class App {
   private renderEditorState() {
     for (const s of this.syncers) s();
     const sw = this.el.palGrid.children;
-    for (let i = 1; i < 256; i++) (sw[i - 1] as HTMLElement).classList.toggle('on', i === this.ed.color);
+    for (let i = 1; i < 256; i++) { const e = sw[i - 1] as HTMLElement; e.classList.toggle('on', i === this.ed.color); e.classList.toggle('locked', this.ed.lockedColors.has(i)); }
     const c = this.doc.palette.get(this.ed.color);
     this.el.activeIdx.textContent = this.colorLabel(this.ed.color);
     this.picker.set(c);
@@ -992,6 +1383,8 @@ export class App {
       'sep',
       { label: 'Export…', shortcut: this.keymap.label('export'), action: () => this.exportDialog() },
       { label: 'Quick export .vox…', action: () => this.exportVox() },
+      { label: 'Import image as voxels…', action: () => this.importImage() },
+      { label: 'Generate…', shortcut: this.keymap.label('generate'), action: () => this.generateDialog() },
       'sep',
       { label: 'Import palette…', action: () => this.importPaletteDialog() },
       { label: 'Export palette…', action: () => this.exportPaletteDialog() },
@@ -1040,6 +1433,13 @@ export class App {
       v('Front', 'front', 'Num 1'), v('Back', 'back', `${MOD}+Num 1`), v('Right', 'right', 'Num 3'), v('Left', 'left', `${MOD}+Num 3`),
       v('Top', 'top', 'Num 7'), v('Bottom', 'bottom', `${MOD}+Num 7`), v('Isometric', 'iso', 'Num 0'),
       { label: 'Orthographic', shortcut: this.keymap.label('ortho'), checked: () => this.vp.cam.orthographic, action: () => this.toggleOrtho() },
+      { label: 'Cameras', submenu: () => [
+        ...[1, 2, 3, 4, 5, 6].map((n) => ({ label: `Camera ${n}`, shortcut: this.keymap.label('camLoad' + n), enabled: () => !!this.doc.cameras[n - 1], action: () => this.loadCamera(n) })),
+        'sep' as const,
+        ...[1, 2, 3, 4, 5, 6].map((n) => ({ label: `Save as camera ${n}`, shortcut: this.keymap.label('camSave' + n), action: () => this.saveCamera(n) })),
+      ] },
+      { label: 'Add reference image…', action: () => this.addReferenceImage() },
+      { label: 'Remove reference images', enabled: () => this.refImages.length > 0, action: () => { for (const r of this.refImages) this.vp.removeReference(r.mesh); this.refImages = []; } },
       { label: 'UI size', submenu: () => [1, 1.15, 1.3, 1.5, 1.75].map((z) => ({ label: `${Math.round(z * 100)}%`, checked: () => this.settings.uiScale === z, action: () => { this.settings.uiScale = z; this.saveSettings(); } })) },
       'sep',
       { label: 'Invert up/down orbit', checked: () => this.settings.invertY, action: () => { this.settings.invertY = !this.settings.invertY; this.saveSettings(); } },
@@ -1062,6 +1462,8 @@ export class App {
       { label: `Use colour #${i}`, action: () => this.ed.setColor(i) },
       { label: 'Select voxels with this colour', action: () => this.ed.selectColor(i) },
       { label: `Replace this colour with #${this.ed.color} in the model`, enabled: () => i !== this.ed.color, action: () => this.replaceColor(i, this.ed.color) },
+      { label: 'Lock colour (no painting over or erasing it)', checked: () => this.ed.lockedColors.has(i), action: () => this.ed.toggleColorLock(i) },
+      { label: 'Unlock all colours', enabled: () => this.ed.lockedColors.size > 0, action: () => { this.ed.lockedColors.clear(); this.ed.onChange(); } },
       'sep',
       { label: 'Copy hex', action: () => navigator.clipboard.writeText(toHex(this.doc.palette.get(i))) },
       { label: 'Paste hex', action: async () => {
@@ -1500,7 +1902,7 @@ export class App {
       if (r === 0) {
         try {
           const p = await readProject(as.data);
-          this.doc.load(p.grid, p.palette, p.bounds, materialsFrom(p.extra), p.extra?.render as Partial<RenderSettings> | undefined, p.extra?.notes as string[] | undefined, objectsFrom(p.extra));
+          this.doc.load(p.grid, p.palette, p.bounds, materialsFrom(p.extra), p.extra?.render as Partial<RenderSettings> | undefined, p.extra?.notes as string[] | undefined, objectsFrom(p.extra), p.extra?.layers as Layer[] | undefined, p.extra?.cameras as (CamState | null)[] | undefined);
           this.doc.filePath = as.meta.path ?? null;
           this.doc.savePath = as.meta.path && /\.vsmith$/i.test(as.meta.path) ? as.meta.path : null;
           // recovered state is not saved yet
@@ -1579,10 +1981,13 @@ export class App {
       let grid: VoxelGrid, palette: Palette, bounds, mats: Material[] | undefined, render: Partial<RenderSettings> | undefined, notes: string[] | undefined;
       let objects: VoxObject[] | undefined;
       let layers: VoxLayer[] | undefined;
+      let cameras: (CamState | null)[] | undefined;
       if (isProject(data)) {
         const p = await readProject(data);
         ({ grid, palette, bounds } = p);
         objects = objectsFrom(p.extra);
+        layers = p.extra?.layers as Layer[] | undefined;
+        cameras = p.extra?.cameras as (CamState | null)[] | undefined;
         mats = materialsFrom(p.extra);
         render = p.extra?.render as Partial<RenderSettings> | undefined;
         notes = p.extra?.notes as string[] | undefined;
@@ -1595,9 +2000,10 @@ export class App {
         notes = r.notes;
         bounds = r.extra?.bounds as typeof bounds;
         render = r.extra?.render as Partial<RenderSettings> | undefined;
+        cameras = r.extra?.cameras as (CamState | null)[] | undefined;
         this.doc.savePath = path;
       } else throw new Error('Unsupported file type');
-      this.doc.load(grid, palette, bounds, mats, render, notes, objects, layers);
+      this.doc.load(grid, palette, bounds, mats, render, notes, objects, layers, cameras);
       this.doc.filePath = path;
       this.ed.cancelOp();
       await this.api.addRecent(path);
@@ -1613,7 +2019,12 @@ export class App {
 
   private projectBytes(withThumb = false) {
     const extra: Record<string, unknown> = { materials: materialsTo(this.doc.materials), render: this.doc.render, notes: this.doc.paletteNotes };
-    if (this.doc.objects.length > 1) extra.objects = this.doc.objects.map((o) => ({ name: o.name, visible: o.visible, d: packGrid(o.grid) }));
+    if (this.doc.objects.length > 1 || this.doc.frameCount > 1) extra.objects = sceneForSave(this.doc).map((o) => ({
+      name: o.name, visible: o.visible, layer: o.layer, rot: o.rot, group: o.group, inst: o.instanceOf, off: o.offset,
+      d: packGrid(o.grid), f: o.frames?.map(packGrid),
+    }));
+    extra.layers = this.doc.layers;
+    if (this.doc.cameras.some(Boolean)) extra.cameras = this.doc.cameras;
     if (withThumb) extra.thumb = this.thumbnail();
     return writeProject({ grid: this.doc.merged(true), palette: this.doc.palette, bounds: this.doc.bounds.state(), extra });
   }
@@ -1642,7 +2053,7 @@ export class App {
   private async writeProjectTo(p: string) {
     try {
       const bytes = /\.vox$/i.test(p)
-        ? writeVoxScene(this.doc.objects, this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render }, this.doc.paletteNotes, this.doc.layers)
+        ? writeVoxScene(sceneForSave(this.doc), this.doc.palette, this.doc.materials, { bounds: this.doc.bounds.state(), render: this.doc.render, ...(this.doc.cameras.some(Boolean) ? { cameras: this.doc.cameras } : {}) }, this.doc.paletteNotes, this.doc.layers)
         : await this.projectBytes(true);
       await this.api.writeFile(p, bytes, true);
       this.doc.savePath = p;
@@ -1687,7 +2098,7 @@ export class App {
     const p = await this.api.saveDialog(`${stem}.vox`, [{ name: 'VOX model', extensions: ['vox'] }], 'Export .vox');
     if (!p) return;
     try {
-      await this.api.writeFile(p, writeVox(this.doc.grid, this.doc.palette, this.doc.materials, undefined, this.doc.paletteNotes));
+      await this.api.writeFile(p, writeVoxScene(sceneForSave(this.doc), this.doc.palette, this.doc.materials, undefined, this.doc.paletteNotes, this.doc.layers));
       const d = this.doc.bounds.dims();
       toast(d.some((v) => v > 256) ? 'Exported (split into 256³ parts)' : 'Exported');
     } catch (err) {
@@ -1696,16 +2107,24 @@ export class App {
   }
 
   private async exportDialog() {
-    type Fmt = 'vox' | 'glb' | 'obj' | 'ply' | 'png';
+    type Fmt = 'vox' | 'glb' | 'obj' | 'ply' | 'png' | 'qb' | 'xraw' | 'schematic' | 'slices' | 'smooth' | 'sprite' | 'turntable' | 'anim';
     const saved = JSON.parse(localStorage.getItem('exportOpts') || '{}');
-    const opts: MeshExportOptions & { fmt: Fmt } = { ...DEFAULT_EXPORT, fmt: 'glb', ...saved };
+    const opts: MeshExportOptions & { fmt: Fmt; img: number; frames: number; smooth: number } = { ...DEFAULT_EXPORT, fmt: 'glb', img: 512, frames: 36, smooth: 2, ...saved };
     const res = await modal<typeof opts>('Export', (close) => {
       const fmt = h('select', { autofocus: true },
         h('option', { value: 'glb' }, 'glTF binary (.glb) — Unity, Unreal, Godot, Blender, web'),
         h('option', { value: 'obj' }, 'Wavefront (.obj + .mtl + palette .png)'),
         h('option', { value: 'ply' }, 'Stanford PLY (.ply, vertex colours)'),
         h('option', { value: 'vox' }, 'VOX model (.vox)'),
+        h('option', { value: 'qb' }, 'Qubicle (.qb, one matrix per object)'),
+        h('option', { value: 'xraw' }, 'XRAW volume (.xraw)'),
+        h('option', { value: 'schematic' }, 'Minecraft schematic (.schematic, concrete blocks)'),
+        h('option', { value: 'smooth' }, 'Smooth mesh (.obj, rounded, vertex colours)'),
+        h('option', { value: 'slices' }, 'Slices: every layer in one sheet (.png)'),
         h('option', { value: 'png' }, 'Image of the current view (.png)'),
+        h('option', { value: 'sprite' }, 'Isometric sprite, transparent (.png)'),
+        h('option', { value: 'turntable' }, 'Turntable: image sequence going round (.png files)'),
+        h('option', { value: 'anim' }, 'Animation: one image per frame (.png files)'),
       );
       fmt.value = opts.fmt;
       const scale = h('input', { type: 'number', step: 'any', min: 0.0001, value: String(opts.scale) });
@@ -1715,6 +2134,11 @@ export class App {
       up.value = opts.up;
       const colors = h('select', null, h('option', { value: 'texture' }, 'Palette texture (256×1)'), h('option', { value: 'vertex' }, 'Vertex colours'));
       colors.value = opts.colors;
+      const img = h('input', { type: 'number', min: 16, max: 4096, value: String(opts.img) }) as HTMLInputElement;
+      const frames = h('input', { type: 'number', min: 2, max: 360, value: String(opts.frames) }) as HTMLInputElement;
+      const smoothN = h('input', { type: 'number', min: 0, max: 10, value: String(opts.smooth) }) as HTMLInputElement;
+      const imgOpts = h('div', null, h('label', { class: 'field' }, 'Image size (px)', img), h('label', { class: 'field frames-field' }, 'Frames', frames));
+      const smoothOpts = h('div', null, h('label', { class: 'field' }, 'Smoothing passes', smoothN));
       const meshOpts = h('div', { class: 'mesh-opts' },
         h('label', { class: 'field' }, 'Size of one voxel', scale),
         h('label', { class: 'field' }, 'Pivot', pivot),
@@ -1724,19 +2148,25 @@ export class App {
       );
       const sync = () => {
         const f = fmt.value;
-        meshOpts.style.display = f === 'vox' || f === 'png' ? 'none' : '';
+        meshOpts.style.display = ['glb', 'obj', 'ply', 'smooth'].includes(f) ? '' : 'none';
+        (meshOpts.querySelector('.note') as HTMLElement).style.display = f === 'smooth' ? 'none' : '';
+        (pivot.closest('.field') as HTMLElement).style.display = f === 'smooth' ? 'none' : '';
+        imgOpts.style.display = ['sprite', 'turntable', 'anim'].includes(f) ? '' : 'none';
+        (imgOpts.querySelector('.frames-field') as HTMLElement).style.display = f === 'turntable' ? '' : 'none';
+        smoothOpts.style.display = f === 'smooth' ? '' : 'none';
         (meshOpts.querySelector('.colors-field') as HTMLElement).style.display = f === 'glb' ? '' : 'none';
       };
       fmt.addEventListener('change', sync);
       sync();
       return h('div', { class: 'modal-body' },
         h('label', { class: 'field' }, 'Format', fmt),
-        meshOpts,
+        meshOpts, imgOpts, smoothOpts,
         h('div', { class: 'modal-foot' },
           h('button', { onclick: () => close(null) }, 'Cancel'),
           h('button', { class: 'primary', onclick: () => close({
             fmt: fmt.value as Fmt, scale: Math.max(0.0001, +scale.value || 1),
             pivot: pivot.value as MeshExportOptions['pivot'], up: up.value as MeshExportOptions['up'], colors: colors.value as MeshExportOptions['colors'],
+            img: Math.max(16, Math.min(4096, +img.value || 512)), frames: Math.max(2, Math.min(360, +frames.value || 36)), smooth: Math.max(0, Math.min(10, +smoothN.value || 0)),
           }) }, 'Export…'),
         ),
       );
@@ -1745,11 +2175,25 @@ export class App {
     localStorage.setItem('exportOpts', JSON.stringify(res));
     if (res.fmt === 'vox') return this.exportVox();
     const stem = this.docName().replace(/\.[^.]+$/, '');
-    const names: Record<string, string> = { glb: 'glTF binary', obj: 'Wavefront OBJ', ply: 'PLY', png: 'PNG image' };
-    const p = await this.api.saveDialog(`${stem}.${res.fmt}`, [{ name: names[res.fmt], extensions: [res.fmt] }], 'Export');
+    const ext: Record<string, string> = { slices: 'png', smooth: 'obj', sprite: 'png', turntable: 'png', anim: 'png' };
+    const e = ext[res.fmt] ?? res.fmt;
+    const names: Record<string, string> = { glb: 'glTF binary', obj: 'Wavefront OBJ', ply: 'PLY', png: 'PNG image', qb: 'Qubicle', xraw: 'XRAW', schematic: 'Schematic' };
+    const p = await this.api.saveDialog(`${stem}${res.fmt === 'slices' ? '_slices' : res.fmt === 'smooth' ? '_smooth' : ''}.${e}`, [{ name: names[e] ?? e.toUpperCase(), extensions: [e] }], 'Export');
     if (!p) return;
     try {
-      if (res.fmt === 'png') {
+      if (res.fmt === 'qb') {
+        await this.api.writeFile(p, writeQB(this.doc.objects.filter((o) => this.doc.isShown(o)), this.doc.palette));
+      } else if (res.fmt === 'xraw') {
+        await this.api.writeFile(p, writeXRAW(this.doc.merged(), this.doc.palette));
+      } else if (res.fmt === 'schematic') {
+        await this.api.writeFile(p, await writeSchematic(this.doc.merged(), this.doc.palette));
+      } else if (res.fmt === 'slices') {
+        await this.api.writeFile(p, await slicesPNG(this.doc.merged(), this.doc.palette));
+      } else if (res.fmt === 'smooth') {
+        await this.api.writeFile(p, smoothOBJ(this.doc.merged(), this.doc.palette, { scale: res.scale, up: res.up, smooth: res.smooth }));
+      } else if (res.fmt === 'sprite' || res.fmt === 'turntable' || res.fmt === 'anim') {
+        await this.exportImages(p, res.fmt, res.img, res.frames);
+      } else if (res.fmt === 'png') {
         this.vp.setHelpersVisible(false);
         const url = this.vp.screenshot();
         this.vp.setHelpersVisible(true);
@@ -1766,6 +2210,41 @@ export class App {
       toast('Exported');
     } catch (err) {
       this.error('Export failed', err);
+    }
+  }
+
+  /** Sprite, turntable or animation frames rendered off screen with a transparent background. */
+  private async exportImages(p: string, kind: 'sprite' | 'turntable' | 'anim', size: number, n: number) {
+    const cam = this.vp.cam;
+    const saved = { yaw: cam.yaw, pitch: cam.pitch, dist: cam.dist, t: cam.target.clone(), o: cam.orthographic, frame: this.doc.frame };
+    const info = await this.api.pathInfo(p);
+    this.vp.setHelpersVisible(false);
+    this.vp.setSelectionVisible(false);
+    this.vp.setCursor(null);
+    this.vp.setGhost([]);
+    try {
+      if (kind !== 'anim') {
+        cam.finishAnimation();
+        if (kind === 'sprite') { cam.yaw = Math.PI / 4; cam.pitch = Math.atan(1 / Math.SQRT2); cam.orthographic = true; }
+        this.vp.frameBox(this.doc.merged().bounds());
+        cam.finishAnimation();
+      }
+      if (kind === 'sprite') { await this.api.writeFile(p, this.vp.renderImage(size, size)); return; }
+      const files: { name: string; data: Uint8Array }[] = [];
+      const count = kind === 'anim' ? this.doc.frameCount : n;
+      for (let k = 0; k < count; k++) {
+        if (kind === 'anim') this.doc.setFrame(k);
+        else cam.yaw = saved.yaw + (Math.PI * 2 * k) / count;
+        files.push({ name: `${info.stem}_${String(k).padStart(3, '0')}.png`, data: this.vp.renderImage(size, size) });
+      }
+      await this.api.writeSiblings(p, files);
+      toast(`${files.length} images saved`);
+    } finally {
+      cam.yaw = saved.yaw; cam.pitch = saved.pitch; cam.dist = saved.dist; cam.target.copy(saved.t); cam.orthographic = saved.o;
+      cam.markChanged();
+      if (kind === 'anim') this.doc.setFrame(saved.frame);
+      this.vp.setHelpersVisible(true);
+      this.vp.setSelectionVisible(true);
     }
   }
 
@@ -1929,13 +2408,13 @@ export class App {
     window.addEventListener('keyup', (e) => { if (e.code === 'Space') setSpace(false); });
     window.addEventListener('blur', () => setSpace(false));
     window.addEventListener('keydown', (e) => {
-      if (e.code === 'Space' && !(e.target as HTMLElement).closest('input, textarea, select, button, .modal')) {
+      if (e.code === 'Space' && !(e.target as HTMLElement).closest?.('input, textarea, select, button, .modal')) {
         setSpace(true);
         e.preventDefault();
         return;
       }
       const t = e.target as HTMLElement;
-      if (t.closest('input, textarea, select, .modal')) return;
+      if (t.closest?.('input, textarea, select, .modal')) return;
       if (document.querySelector('.modal-back')) return;
       if (this.projKey(e)) return;
       const mod = e.ctrlKey || e.metaKey;
@@ -1965,6 +2444,13 @@ export class App {
         handled = true;
       }
       if (ed.floating && mod && k === 'r') { ed.rotateFloat(2); e.preventDefault(); return; }
+      if (ed.tool === 'object' && !mod) {
+        const { right, forward } = ed.cameraAxes();
+        const neg = (v: Vec3): Vec3 => [-v[0], -v[1], -v[2]];
+        const step: Record<string, Vec3> = { ArrowLeft: neg(right), ArrowRight: right, ArrowUp: forward, ArrowDown: neg(forward), PageUp: [0, 1, 0], PageDown: [0, -1, 0] };
+        if (step[e.key]) { ed.nudgeObjects(e.shiftKey ? step[e.key].map((v) => v * 8) as Vec3 : step[e.key]); e.preventDefault(); return; }
+      }
+      if (ed.tool === 'brush' && ed.brush === 'pattern' && !mod && k === 'r' && !e.shiftKey) { ed.rotatePattern(); e.preventDefault(); return; }
 
       // keymap (rebindable in Settings)
       const combo = comboOf(e);
@@ -2002,7 +2488,16 @@ export class App {
       grid: () => this.toggleGrid(), mode: () => this.setMode(this.mode === 'model' ? 'render' : 'model'),
       fullscreen: () => this.api.toggleFullscreen(), uiBigger: () => ui(0.125), uiSmaller: () => ui(-0.125),
       shortcuts: () => this.shortcutsDialog(),
+      brushPattern: () => ed.setBrush('pattern'), colorLock: () => ed.toggleColorLock(ed.color),
+      objectMode: () => ed.setTool(ed.tool === 'object' ? 'brush' : 'object'),
+      objNew: () => this.doc.addObject(), objDuplicate: () => this.doc.duplicateObject(), objInstance: () => this.doc.instanceObject(),
+      objGroup: () => this.groupPrompt(), generate: () => this.generateDialog(),
+      framePrev: () => this.doc.setFrame(this.doc.frame - 1 < 0 ? this.doc.frameCount - 1 : this.doc.frame - 1),
+      frameNext: () => this.doc.setFrame((this.doc.frame + 1) % this.doc.frameCount),
+      frameAdd: () => this.doc.addFrame(), play: () => this.togglePlay(),
     };
+    const cm = /^cam(Load|Save)(\d)$/.exec(id);
+    if (cm) { if (cm[1] === 'Save') this.saveCamera(+cm[2]); else this.loadCamera(+cm[2]); return; }
     acts[id]?.();
   }
 }
@@ -2037,14 +2532,22 @@ function packGrid(g: VoxelGrid): string {
   for (let k = 0; k < b.length; k += 0x8000) s += String.fromCharCode(...b.subarray(k, k + 0x8000));
   return btoa(s);
 }
+function unpackGrid(d: string): VoxelGrid {
+  const bin = atob(d), b = new Uint8Array(bin.length);
+  for (let k = 0; k < bin.length; k++) b[k] = bin.charCodeAt(k);
+  const a = new Int32Array(b.buffer), g = new VoxelGrid();
+  for (let k = 0; k + 3 < a.length; k += 4) g.set(a[k], a[k + 1], a[k + 2], a[k + 3]);
+  return g;
+}
 function objectsFrom(extra?: Record<string, unknown>): VoxObject[] | undefined {
-  const raw = extra?.objects as { name: string; visible: boolean; d: string }[] | undefined;
-  if (!Array.isArray(raw) || raw.length < 2) return undefined;
+  type Raw = { name: string; visible: boolean; d: string; f?: string[]; layer?: number; rot?: number[][]; group?: string; inst?: number; off?: [number, number, number] };
+  const raw = extra?.objects as Raw[] | undefined;
+  if (!Array.isArray(raw) || !raw.length) return undefined;
   return raw.map((o) => {
-    const bin = atob(o.d), b = new Uint8Array(bin.length);
-    for (let k = 0; k < bin.length; k++) b[k] = bin.charCodeAt(k);
-    const a = new Int32Array(b.buffer), g = new VoxelGrid();
-    for (let k = 0; k + 3 < a.length; k += 4) g.set(a[k], a[k + 1], a[k + 2], a[k + 3]);
-    return { name: o.name ?? '', visible: o.visible !== false, grid: g };
+    const frames = o.f && o.f.length > 1 ? o.f.map(unpackGrid) : undefined;
+    return {
+      name: o.name ?? '', visible: o.visible !== false, grid: frames ? frames[0] : unpackGrid(o.d), frames,
+      layer: o.layer, rot: o.rot, group: o.group, instanceOf: o.inst, offset: o.off,
+    };
   });
 }

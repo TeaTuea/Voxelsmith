@@ -30,6 +30,13 @@ export class Viewport {
   /** object id -> chunk key -> meshes */
   private objMeshes = new Map<number, Map<string, THREE.Mesh[]>>();
   private objVisible = new Map<number, boolean>();
+  /** grid each object's meshes were built from (frames swap grids) */
+  private objGrid = new Map<number, VoxelGrid>();
+  /** live offset while dragging objects around */
+  private objOffset = new Map<number, Vec3>();
+  private onion: THREE.Mesh;
+  private onionMat = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.22, depthWrite: false });
+  private refs = new THREE.Group();
   /** objects other than the one being edited are drawn slightly faded */
   private otherMat = new THREE.MeshLambertMaterial({ vertexColors: true, color: 0xa8a8a8 });
   private activeId = -1;
@@ -79,6 +86,11 @@ export class Viewport {
     this.scene.add(fill);
 
     this.scene.add(this.grid);
+    this.scene.add(this.refs);
+    this.onion = new THREE.Mesh(new THREE.BufferGeometry(), this.onionMat);
+    this.onion.renderOrder = 3;
+    this.onion.frustumCulled = false;
+    this.scene.add(this.onion);
 
     const boxGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
     this.boundsBox = new THREE.LineSegments(
@@ -192,6 +204,7 @@ export class Viewport {
   /** Rebuild meshes for chunks that changed, for every object. */
   syncMeshes() {
     let changed = false;
+    this.doc.syncInstances();
     const objs = this.doc.objects;
     const act = this.doc.activeObject;
     const live = new Set(objs.map((o) => o.id));
@@ -202,8 +215,11 @@ export class Viewport {
     for (const o of objs) {
       let meshes = this.objMeshes.get(o.id);
       if (!meshes) { meshes = new Map(); this.objMeshes.set(o.id, meshes); o.grid.markAllDirty(); }
-      if (this.objVisible.get(o.id) !== o.visible) { this.objVisible.set(o.id, o.visible); o.grid.markAllDirty(); }
+      const shown = this.doc.isShown(o);
+      if (this.objVisible.get(o.id) !== shown) { this.objVisible.set(o.id, shown); o.grid.markAllDirty(); }
+      if (this.objGrid.get(o.id) !== o.grid) { this.objGrid.set(o.id, o.grid); this.dropMeshes(meshes); o.grid.markAllDirty(); }
       const grid = o.grid;
+      const off = this.objOffset.get(o.id);
       if (grid.dirty.size === 0) continue;
       changed = true;
       const mat = o === act || objs.length === 1 ? this.material : this.otherMat;
@@ -211,7 +227,7 @@ export class Viewport {
         for (const old of meshes.get(key) ?? []) { old.geometry.dispose(); this.scene.remove(old); }
         meshes.delete(key);
         const c = grid.chunks.get(key);
-        if (!c || !o.visible) continue;
+        if (!c || !shown) continue;
         const list: THREE.Mesh[] = [];
         const a = buildChunkArrays(grid, c, this.linearPalette, this.opaqueRemap ? { remap: this.opaqueRemap } : undefined);
         if (a.indices.length) list.push(new THREE.Mesh(arraysToGeometry(a), mat));
@@ -220,13 +236,64 @@ export class Viewport {
           if (g.indices.length) { const m = new THREE.Mesh(arraysToGeometry(g), this.glassMat); m.renderOrder = 1; list.push(m); }
         }
         if (!list.length) continue;
-        for (const m of list) this.scene.add(m);
+        for (const m of list) { if (off) m.position.set(off[0], off[1], off[2]); this.scene.add(m); }
         meshes.set(key, list);
       }
       grid.dirty.clear();
     }
     if (changed) this.requestRender();
   }
+  /** Shift objects' meshes while they're dragged (null clears). */
+  setObjectOffset(ids: number[] | null, d?: Vec3) {
+    for (const [id] of this.objOffset) this.objOffset.set(id, [0, 0, 0]);
+    if (ids && d) for (const id of ids) this.objOffset.set(id, d);
+    for (const [id, m] of this.objMeshes) {
+      const o = this.objOffset.get(id) ?? [0, 0, 0];
+      for (const list of m.values()) for (const x of list) x.position.set(o[0], o[1], o[2]);
+    }
+    if (!ids) this.objOffset.clear();
+    this.requestRender();
+  }
+
+  /** Faint copy of another animation frame (null hides it). */
+  setOnion(g: VoxelGrid | null) {
+    this.onion.geometry.dispose();
+    this.onion.geometry = g && g.count ? arraysToGeometry(buildGridArrays(g, this.linearPalette, false)) : new THREE.BufferGeometry();
+    this.requestRender();
+  }
+
+  // ---------------- reference images ----------------
+  /** Show an image on a plane: front (XY), side (ZY) or top (XZ), `width` voxels wide, bottom-left at `at`. */
+  addReference(img: ImageBitmap | HTMLCanvasElement, plane: 'front' | 'side' | 'top', width: number, at: Vec3, opacity: number): THREE.Mesh {
+    const tex = new THREE.Texture(img as HTMLCanvasElement);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.magFilter = THREE.NearestFilter;
+    tex.needsUpdate = true;
+    const h = width * (img.height / img.width);
+    const geo = new THREE.PlaneGeometry(width, h);
+    geo.translate(width / 2, h / 2, 0);
+    const m = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity, side: THREE.DoubleSide, depthWrite: false }));
+    m.renderOrder = 2;
+    this.placeReference(m, plane, at);
+    this.refs.add(m);
+    this.requestRender();
+    return m;
+  }
+  placeReference(m: THREE.Mesh, plane: 'front' | 'side' | 'top', at: Vec3) {
+    m.rotation.set(0, 0, 0);
+    if (plane === 'side') m.rotation.y = -Math.PI / 2;
+    if (plane === 'top') m.rotation.x = -Math.PI / 2;
+    m.position.set(at[0], at[1], at[2]);
+    this.requestRender();
+  }
+  removeReference(m: THREE.Mesh) {
+    this.refs.remove(m);
+    m.geometry.dispose();
+    (m.material as THREE.MeshBasicMaterial).map?.dispose();
+    (m.material as THREE.Material).dispose();
+    this.requestRender();
+  }
+
   private dropMeshes(m: Map<string, THREE.Mesh[]>) {
     for (const list of m.values()) for (const x of list) { x.geometry.dispose(); this.scene.remove(x); }
     m.clear();
@@ -446,8 +513,21 @@ export class Viewport {
     };
   }
 
-  castRay(ray: THREE.Ray): Hit | null {
-    const grid = this.doc.grid;
+  /** The shown, unlocked object under the mouse (index), nearest first. */
+  pickObject(clientX: number, clientY: number): number {
+    const ray = this.ray(clientX, clientY);
+    let best = -1, bestD = Infinity;
+    this.doc.objects.forEach((o, i) => {
+      if (!this.doc.isShown(o) || this.doc.isLocked(o)) return;
+      const h = this.castRay(ray, o.grid);
+      if (!h) return;
+      const d = ray.origin.distanceToSquared(new THREE.Vector3(h.pos[0] + 0.5, h.pos[1] + 0.5, h.pos[2] + 0.5));
+      if (d < bestD) { bestD = d; best = i; }
+    });
+    return best;
+  }
+
+  castRay(ray: THREE.Ray, grid: VoxelGrid = this.doc.grid): Hit | null {
     const b = grid.bounds();
     if (!b) return null;
     const box = new THREE.Box3(
@@ -532,6 +612,29 @@ export class Viewport {
     const c = new THREE.Vector3((b.min[0] + b.max[0] + 1) / 2, (b.min[1] + b.max[1] + 1) / 2, (b.min[2] + b.max[2] + 1) / 2);
     const r = Math.hypot(b.max[0] - b.min[0] + 1, b.max[1] - b.min[1] + 1, b.max[2] - b.min[2] + 1) / 2;
     this.cam.frame(c, Math.max(r, 4));
+  }
+
+  private exportRenderer: THREE.WebGLRenderer | null = null;
+  /** Render the scene off screen at w×h (transparent background by default) as PNG bytes. */
+  renderImage(w: number, h: number, transparent = true): Uint8Array {
+    this.syncMeshes();
+    if (!this.exportRenderer) this.exportRenderer = new THREE.WebGLRenderer({ alpha: true, antialias: true, preserveDrawingBuffer: true });
+    const r = this.exportRenderer;
+    r.setPixelRatio(1);
+    r.setSize(w, h, false);
+    r.setClearColor(0x000000, 0);
+    const bg = this.scene.background;
+    if (transparent) this.scene.background = null;
+    const p = this.canvas.parentElement!;
+    this.cam.setAspect(w / h);
+    this.cam.update();
+    r.render(this.scene, this.cam.camera);
+    this.scene.background = bg;
+    this.cam.setAspect(p.clientWidth / Math.max(1, p.clientHeight));
+    this.cam.update();
+    this.requestRender();
+    const url = r.domElement.toDataURL('image/png');
+    return Uint8Array.from(atob(url.split(',')[1]), (c) => c.charCodeAt(0));
   }
 
   screenshot(): string {

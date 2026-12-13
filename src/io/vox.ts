@@ -14,7 +14,7 @@ const toOurs = (x: number, y: number, z: number): [number, number, number] => [x
 const toVox = (x: number, y: number, z: number): [number, number, number] => [x, -z - 1, y];
 
 interface Model { size: [number, number, number]; xyzi: Uint8Array }
-interface Node { layer?: number; type: 'TRN' | 'GRP' | 'SHP'; attrs: Record<string, string>; child?: number; children?: number[]; models?: number[]; frame?: Record<string, string> }
+interface Node { layer?: number; type: 'TRN' | 'GRP' | 'SHP'; attrs: Record<string, string>; child?: number; children?: number[]; models?: number[]; frames?: number[]; frame?: Record<string, string> }
 
 function readString(r: BinReader) {
   const n = r.i32();
@@ -63,6 +63,13 @@ export interface VoxObject {
   layerHidden?: boolean;
   /** the part's rotation in the file (vox axes); written back so the part keeps its orientation */
   rot?: number[][];
+  /** group path ("arms" or "body/arms") */
+  group?: string;
+  /** animation: one grid per frame (grid is frame 0) */
+  frames?: VoxelGrid[];
+  /** linked copy of another object (index in the list) moved by `offset` (our axes) */
+  instanceOf?: number;
+  offset?: [number, number, number];
 }
 export interface VoxLayer { id: number; attrs: Record<string, string> }
 
@@ -171,14 +178,14 @@ export function readVox(data: Uint8Array): VoxReadResult {
         const nid = r.i32();
         const attrs = readDict(r);
         const n = r.i32();
-        // animated shapes list one model per frame (_f): keep only the first frame
-        let first: { m: number; f: number } | null = null;
+        // animated shapes list one model per keyframe (_f)
+        const list: { m: number; f: number }[] = [];
         for (let i = 0; i < n; i++) {
           const m = r.i32();
-          const f = +(readDict(r)._f ?? 0);
-          if (!first || f < first.f) first = { m, f };
+          list.push({ m, f: +(readDict(r)._f ?? 0) });
         }
-        nodes.set(nid, { type: 'SHP', attrs, models: first ? [first.m] : [] });
+        list.sort((a, b) => a.f - b.f);
+        nodes.set(nid, { type: 'SHP', attrs, models: list.map((x) => x.m), frames: list.map((x) => x.f) });
       }
       r.pos = contentEnd + childSize;
     }
@@ -214,7 +221,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
   const notes = rawNotes.slice().reverse();
 
   const objects: VoxObject[] = [];
-  const place = (m: Model, rot: number[][], t: number[], obj?: VoxObject) => {
+  const place = (m: Model, rot: number[][], t: number[], obj?: VoxObject, into?: VoxelGrid) => {
     const px = Math.floor(m.size[0] / 2), py = Math.floor(m.size[1] / 2), pz = Math.floor(m.size[2] / 2);
     const d = m.xyzi;
     for (let i = 0; i < d.length; i += 4) {
@@ -225,6 +232,7 @@ export function readVox(data: Uint8Array): VoxReadResult {
       const wy = t[1] + rot[1][0] * lx + rot[1][1] * ly + rot[1][2] * lz;
       const wz = t[2] + rot[2][0] * lx + rot[2][1] * ly + rot[2][2] * lz;
       const [x, y, z] = toOurs(wx, wy, wz);
+      if (into) { into.set(x, y, z, remap[c]); continue; }
       if (!obj || obj.visible) grid.set(x, y, z, remap[c]);
       obj?.grid.set(x, y, z, remap[c]);
     }
@@ -232,11 +240,16 @@ export function readVox(data: Uint8Array): VoxReadResult {
 
   if (nodes.size > 0 && nodes.has(0)) {
     const layerHidden = (l?: number) => l !== undefined && l >= 0 && layers.find((x) => x.id === l)?.attrs._hidden === '1';
-    const visit = (id: number, rot: number[][], t: number[], depth: number, name = '', hidden = false, layer = -1) => {
+    /** shape node -> first object made from it (later uses become instances) */
+    const shpFirst = new Map<number, { idx: number; t: number[]; rot: number[][] }>();
+    const visit = (id: number, rot: number[][], t: number[], depth: number, name = '', hidden = false, layer = -1, group = '') => {
       const n = nodes.get(id);
       if (!n || depth > 64) return;
       if (n.type === 'TRN') {
-        const nm = n.attrs['_name'] || name;
+        const childIsGroup = nodes.get(n.child!)?.type === 'GRP';
+        // a named transform above a group names the group, not the parts inside
+        const nm = childIsGroup ? name : n.attrs['_name'] || name;
+        const grp = childIsGroup && n.attrs['_name'] ? (group ? group + '/' : '') + n.attrs['_name'] : group;
         const hid = hidden || n.attrs['_hidden'] === '1';
         const lay = n.layer !== undefined && n.layer >= 0 ? n.layer : layer;
         const f = n.frame ?? {};
@@ -247,16 +260,37 @@ export function readVox(data: Uint8Array): VoxReadResult {
           t[1] + rot[1][0] * lt[0] + rot[1][1] * lt[1] + rot[1][2] * lt[2],
           t[2] + rot[2][0] * lt[0] + rot[2][1] * lt[1] + rot[2][2] * lt[2],
         ];
-        visit(n.child!, mul(rot, lr), nt, depth + 1, nm, hid, lay);
+        visit(n.child!, mul(rot, lr), nt, depth + 1, nm, hid, lay, grp);
       } else if (n.type === 'GRP') {
-        for (const c of n.children!) visit(c, rot, t, depth + 1, name, hidden, layer);
+        for (const c of n.children!) visit(c, rot, t, depth + 1, name, hidden, layer, group);
       } else {
-        for (const mi of n.models!) if (models[mi]) {
-          const lh = layerHidden(layer);
-          const obj: VoxObject = { name: name || `obj ${objects.length + 1}`, grid: new VoxelGrid(), visible: !hidden && !lh, layerHidden: lh && !hidden, rot: isIdent(rot) ? undefined : rot };
-          if (layer >= 0) obj.layer = layer;
-          place(models[mi], rot, t, obj);
-          if (obj.grid.count) objects.push(obj);
+        const ms = n.models!.filter((mi) => models[mi]);
+        if (!ms.length) return;
+        const lh = layerHidden(layer);
+        const obj: VoxObject = { name: name || `obj ${objects.length + 1}`, grid: new VoxelGrid(), visible: !hidden && !lh, layerHidden: lh && !hidden, rot: isIdent(rot) ? undefined : rot };
+        if (layer >= 0) obj.layer = layer;
+        if (group) obj.group = group;
+        place(models[ms[0]], rot, t, obj);
+        if (ms.length > 1) {
+          // keyframes: a model holds until the next one
+          const fr = n.frames!, last = Math.min(fr[fr.length - 1], 999);
+          const keyed = ms.map((mi) => { const g = new VoxelGrid(); place(models[mi], rot, t, undefined, g); return g; });
+          obj.frames = [];
+          for (let f = 0, k = 0; f <= last; f++) {
+            while (k + 1 < fr.length && fr[k + 1] <= f) k++;
+            obj.frames.push(f === 0 ? obj.grid : keyed[k].clone());
+          }
+          if (obj.frames.length < 2) delete obj.frames;
+        }
+        const first = shpFirst.get(id);
+        if (first && JSON.stringify(first.rot) === JSON.stringify(rot)) {
+          const d = [t[0] - first.t[0], t[1] - first.t[1], t[2] - first.t[2]];
+          obj.instanceOf = first.idx;
+          obj.offset = [d[0], d[2], -d[1]];
+        }
+        if (obj.grid.count || obj.frames) {
+          if (!first) shpFirst.set(id, { idx: objects.length, t, rot });
+          objects.push(obj);
         }
       }
     };
@@ -303,48 +337,97 @@ export function writeVox(grid: VoxelGrid, palette: Palette, materials?: Material
   return writeVoxScene([{ name: '', grid, visible: true }], palette, materials, extra, notes);
 }
 
-type Tile = { origin: [number, number, number]; vox: number[]; min: number[]; max: number[]; name: string; hidden: boolean; layer: number; rot?: number[][] };
+type Tile = { origin: [number, number, number]; vox: number[]; min: number[]; max: number[] };
 
-/** One object's voxels in vox space, bucketed into 256³ tiles (objects bigger than 256 split up). */
-function tilesOf(grid: VoxelGrid, name: string, hidden: boolean, layer = 0, rot?: number[][]): Tile[] {
-  const tiles = new Map<string, Tile>();
-  // rotated parts are stored unrotated (local axes), like the file had them
-  const R = isIdent(rot) ? undefined : rot!;
-  const toVoxL = (x: number, y: number, z: number): number[] => {
-    const v = toVox(x, y, z);
-    if (!R) return v;
-    return [0, 1, 2].map((j) => R[0][j] * v[0] + R[1][j] * v[1] + R[2][j] * v[2]); // Rᵀ·v
-  };
-  let gmin = [Infinity, Infinity, Infinity];
-  grid.forEach((x, y, z) => {
-    const v = toVoxL(x, y, z);
-    for (let a = 0; a < 3; a++) if (v[a] < gmin[a]) gmin[a] = v[a];
-  });
-  if (!isFinite(gmin[0])) return [];
+/** Voxels of a grid in vox space (rotated parts unrotated into their local axes). */
+function voxCells(grid: VoxelGrid, R?: number[][]): number[] {
+  const out: number[] = [];
   grid.forEach((x, y, z, c) => {
-    const v = toVoxL(x, y, z);
+    const v = toVox(x, y, z);
+    if (R) out.push(R[0][0] * v[0] + R[1][0] * v[1] + R[2][0] * v[2], R[0][1] * v[0] + R[1][1] * v[1] + R[2][1] * v[2], R[0][2] * v[0] + R[1][2] * v[1] + R[2][2] * v[2], c);
+    else out.push(v[0], v[1], v[2], c);
+  });
+  return out;
+}
+
+/** Bucket cells into 256³ tiles starting at `gmin` (objects bigger than 256 split up). */
+function tilesOfCells(cells: number[], gmin: number[]): Tile[] {
+  const tiles = new Map<string, Tile>();
+  for (let i = 0; i < cells.length; i += 4) {
+    const v = [cells[i], cells[i + 1], cells[i + 2]];
     const tx = Math.floor((v[0] - gmin[0]) / VOX_TILE), ty = Math.floor((v[1] - gmin[1]) / VOX_TILE), tz = Math.floor((v[2] - gmin[2]) / VOX_TILE);
     const key = tx + ',' + ty + ',' + tz;
     let t = tiles.get(key);
-    if (!t) {
-      t = { origin: [gmin[0] + tx * VOX_TILE, gmin[1] + ty * VOX_TILE, gmin[2] + tz * VOX_TILE], vox: [], min: [255, 255, 255], max: [0, 0, 0], name, hidden, layer, rot: R };
-      tiles.set(key, t);
-    }
+    if (!t) { t = { origin: [gmin[0] + tx * VOX_TILE, gmin[1] + ty * VOX_TILE, gmin[2] + tz * VOX_TILE], vox: [], min: [255, 255, 255], max: [0, 0, 0] }; tiles.set(key, t); }
     const l = [v[0] - t.origin[0], v[1] - t.origin[1], v[2] - t.origin[2]];
-    for (let a = 0; a < 3; a++) {
-      if (l[a] < t.min[a]) t.min[a] = l[a];
-      if (l[a] > t.max[a]) t.max[a] = l[a];
-    }
-    t.vox.push(l[0], l[1], l[2], c);
-  });
+    for (let a = 0; a < 3; a++) { if (l[a] < t.min[a]) t.min[a] = l[a]; if (l[a] > t.max[a]) t.max[a] = l[a]; }
+    t.vox.push(l[0], l[1], l[2], cells[i + 3]);
+  }
   return [...tiles.values()];
 }
 
+function minOf(cells: number[], acc = [Infinity, Infinity, Infinity]) {
+  for (let i = 0; i < cells.length; i += 4) for (let a = 0; a < 3; a++) if (cells[i + a] < acc[a]) acc[a] = cells[i + a];
+  return acc;
+}
+
+/** A shape node to write: one model per frame, all placed at the same centre. */
+interface ShapeOut { models: { size: number[]; vox: number[] }[]; center: number[]; rot?: number[][] }
+interface EntryOut { shape: number; name: string; hidden: boolean; layer: number; group: string; t: number[]; rot?: number[][] }
+
 /** Write a scene: every object becomes its own named shape, like other voxel editors expect. */
 export function writeVoxScene(objects: VoxObject[], palette: Palette, materials?: Material[], extra?: Record<string, unknown>, notes?: string[], layers?: VoxLayer[]): Uint8Array {
-  const list: Tile[] = [];
-  for (const o of objects) list.push(...tilesOf(o.grid, o.name, !o.visible && !o.layerHidden, o.layer ?? 0, o.rot));
-  if (list.length === 0) list.push({ origin: [0, 0, 0], vox: [], min: [0, 0, 0], max: [0, 0, 0], name: '', hidden: false, layer: 0 });
+  const shapes: ShapeOut[] = [];
+  const entries: EntryOut[] = [];
+  /** object index -> its single shape (only for objects written as one shape, so instances can point at it) */
+  const shapeOf = new Map<number, number>();
+  const centreOf = (t: Tile, minL: number[], size: number[], R?: number[][]) => {
+    const o = [t.origin[0] + minL[0], t.origin[1] + minL[1], t.origin[2] + minL[2]];
+    const c = [o[0] + Math.floor(size[0] / 2), o[1] + Math.floor(size[1] / 2), o[2] + Math.floor(size[2] / 2)];
+    return R ? [0, 1, 2].map((i) => R[i][0] * c[0] + R[i][1] * c[1] + R[i][2] * c[2]) : c;
+  };
+  objects.forEach((o, oi) => {
+    const R = isIdent(o.rot) ? undefined : o.rot!;
+    const base = { name: o.name, hidden: !o.visible && !o.layerHidden, layer: o.layer ?? 0, group: o.group ?? '', rot: R };
+    // linked copy: another transform pointing at the original's shape
+    const src = o.instanceOf !== undefined ? shapeOf.get(o.instanceOf) : undefined;
+    if (src !== undefined && objects[o.instanceOf!] && JSON.stringify(objects[o.instanceOf!].rot ?? null) === JSON.stringify(o.rot ?? null)) {
+      const d = o.offset ?? [0, 0, 0];
+      const c = shapes[src].center;
+      entries.push({ ...base, shape: src, t: [c[0] + d[0], c[1] - d[2], c[2] + d[1]] });
+      return;
+    }
+    const frames = o.frames && o.frames.length > 1 ? o.frames : [o.grid];
+    const cells = frames.map((g) => voxCells(g, R));
+    const gmin = cells.reduce((acc, c) => minOf(c, acc), [Infinity, Infinity, Infinity]);
+    if (!isFinite(gmin[0])) return;
+    if (frames.length > 1) {
+      // animated: every frame in one shared box (falls back to frame 0 if bigger than a tile)
+      const tiles = cells.map((c) => tilesOfCells(c, gmin));
+      if (tiles.every((t) => t.length <= 1)) {
+        const mn = [255, 255, 255], mx = [0, 0, 0];
+        for (const ts of tiles) for (const t of ts) for (let a = 0; a < 3; a++) { mn[a] = Math.min(mn[a], t.min[a]); mx[a] = Math.max(mx[a], t.max[a]); }
+        const size = [mx[0] - mn[0] + 1, mx[1] - mn[1] + 1, mx[2] - mn[2] + 1];
+        const origin = tiles.find((t) => t.length)![0].origin;
+        const models = tiles.map((ts) => ({ size, vox: (ts[0]?.vox ?? []).map((v, i) => (i % 4 === 3 ? v : v - mn[i % 4])) }));
+        const center = centreOf({ origin, vox: [], min: mn, max: mx }, mn, size, R);
+        shapeOf.set(oi, shapes.length);
+        entries.push({ ...base, shape: shapes.length, t: center });
+        shapes.push({ models, center, rot: R });
+        return;
+      }
+    }
+    const tiles = tilesOfCells(cells[0], gmin);
+    for (const t of tiles) {
+      const size = [t.max[0] - t.min[0] + 1, t.max[1] - t.min[1] + 1, t.max[2] - t.min[2] + 1];
+      const vox = t.vox.map((v, i) => (i % 4 === 3 ? v : v - t.min[i % 4]));
+      const center = centreOf(t, t.min, size, R);
+      if (tiles.length === 1) shapeOf.set(oi, shapes.length);
+      entries.push({ ...base, shape: shapes.length, t: center });
+      shapes.push({ models: [{ size, vox }], center, rot: R });
+    }
+  });
+  if (!entries.length) { shapes.push({ models: [{ size: [1, 1, 1], vox: [] }], center: [0, 0, 0] }); entries.push({ shape: 0, name: '', hidden: false, layer: 0, group: '', t: [0, 0, 0] }); }
 
   const w = new BinWriter();
   w.ascii('VOX ');
@@ -355,48 +438,73 @@ export function writeVoxScene(objects: VoxObject[], palette: Palette, materials?
   w.i32(0);
   const childStart = w.pos;
 
-  const placements: [number, number, number][] = [];
-  for (const t of list) {
-    // shrink each model to its content so we don't waste space
-    const size: [number, number, number] = [t.max[0] - t.min[0] + 1, t.max[1] - t.min[1] + 1, t.max[2] - t.min[2] + 1];
-    chunk(w, 'SIZE', (w) => { w.i32(size[0]); w.i32(size[1]); w.i32(size[2]); });
-    chunk(w, 'XYZI', (w) => {
-      w.i32(t.vox.length / 4);
-      for (let i = 0; i < t.vox.length; i += 4) {
-        w.u8(t.vox[i] - t.min[0]); w.u8(t.vox[i + 1] - t.min[1]); w.u8(t.vox[i + 2] - t.min[2]); w.u8(t.vox[i + 3]);
-      }
-    });
-    const o = [t.origin[0] + t.min[0], t.origin[1] + t.min[1], t.origin[2] + t.min[2]];
-    const c = [o[0] + Math.floor(size[0] / 2), o[1] + Math.floor(size[1] / 2), o[2] + Math.floor(size[2] / 2)];
-    // world position of the model centre (rotated parts: R·c)
-    const R = t.rot;
-    placements.push(R ? [0, 1, 2].map((i) => R[i][0] * c[0] + R[i][1] * c[1] + R[i][2] * c[2]) as [number, number, number] : c as [number, number, number]);
+  // models, numbered in shape order
+  const firstModel: number[] = [];
+  let mcount = 0;
+  for (const sh of shapes) {
+    firstModel.push(mcount);
+    for (const m of sh.models) {
+      chunk(w, 'SIZE', (w) => { w.i32(m.size[0]); w.i32(m.size[1]); w.i32(m.size[2]); });
+      chunk(w, 'XYZI', (w) => {
+        w.i32(m.vox.length / 4);
+        for (let i = 0; i < m.vox.length; i++) w.u8(m.vox[i]);
+      });
+      mcount++;
+    }
   }
 
-  // scene graph: root TRN(0) -> GRP(1) -> [TRN -> SHP] per model
+  // scene graph: root TRN(0) -> GRP(1) -> [TRN -> SHP] per entry, grouped entries under TRN(name) -> GRP
+  let nextId = 2;
+  const shpNode = new Map<number, number>();
+  const nodesOut: ((w: BinWriter) => void)[] = [];
+  const writeEntry = (e: EntryOut): number => {
+    const tid = nextId++;
+    let sid = shpNode.get(e.shape);
+    const newShape = sid === undefined;
+    if (newShape) { sid = nextId++; shpNode.set(e.shape, sid); }
+    nodesOut.push(() => chunk(w, 'nTRN', (w) => {
+      const attrs: Record<string, string> = {};
+      if (e.name) attrs._name = e.name;
+      if (e.hidden) attrs._hidden = '1';
+      w.i32(tid); writeDict(w, attrs); w.i32(sid!); w.i32(-1); w.i32(e.layer); w.i32(1);
+      const fr: Record<string, string> = {};
+      if (e.rot) fr._r = String(encodeRotation(e.rot));
+      fr._t = `${e.t[0]} ${e.t[1]} ${e.t[2]}`;
+      writeDict(w, fr);
+    }));
+    if (newShape) {
+      const sh = shapes[e.shape], s0 = firstModel[e.shape];
+      nodesOut.push(() => chunk(w, 'nSHP', (w) => {
+        w.i32(sid!); writeDict(w, {}); w.i32(sh.models.length);
+        sh.models.forEach((_, k) => { w.i32(s0 + k); writeDict(w, sh.models.length > 1 ? { _f: String(k) } : {}); });
+      }));
+    }
+    return tid;
+  };
+  const rootChildren: number[] = [];
+  const groups = new Map<string, EntryOut[]>();
+  for (const e of entries) {
+    if (!e.group) { rootChildren.push(writeEntry(e)); continue; }
+    if (!groups.has(e.group)) { groups.set(e.group, []); rootChildren.push(-groups.size); }
+    groups.get(e.group)!.push(e);
+  }
+  const groupIds: number[] = [];
+  for (const [gname, list] of groups) {
+    const tid = nextId++, gid = nextId++;
+    groupIds.push(tid);
+    const kids = list.map(writeEntry);
+    nodesOut.push(() => chunk(w, 'nTRN', (w) => { w.i32(tid); writeDict(w, { _name: gname }); w.i32(gid); w.i32(-1); w.i32(list[0].layer); w.i32(1); writeDict(w, {}); }));
+    nodesOut.push(() => chunk(w, 'nGRP', (w) => { w.i32(gid); writeDict(w, {}); w.i32(kids.length); for (const k of kids) w.i32(k); }));
+  }
+  const rootList = rootChildren.map((c) => (c < 0 ? groupIds[-c - 1] : c));
   chunk(w, 'nTRN', (w) => {
     w.i32(0); writeDict(w, {}); w.i32(1); w.i32(-1); w.i32(-1); w.i32(1); writeDict(w, {});
   });
   chunk(w, 'nGRP', (w) => {
-    w.i32(1); writeDict(w, {}); w.i32(list.length);
-    for (let i = 0; i < list.length; i++) w.i32(2 + i * 2);
+    w.i32(1); writeDict(w, {}); w.i32(rootList.length);
+    for (const c of rootList) w.i32(c);
   });
-  for (let i = 0; i < list.length; i++) {
-    const p = placements[i];
-    chunk(w, 'nTRN', (w) => {
-      const attrs: Record<string, string> = {};
-      if (list[i].name) attrs._name = list[i].name;
-      if (list[i].hidden) attrs._hidden = '1';
-      w.i32(2 + i * 2); writeDict(w, attrs); w.i32(3 + i * 2); w.i32(-1); w.i32(list[i].layer); w.i32(1);
-      const fr: Record<string, string> = {};
-      if (list[i].rot) fr._r = String(encodeRotation(list[i].rot!));
-      fr._t = `${p[0]} ${p[1]} ${p[2]}`;
-      writeDict(w, fr);
-    });
-    chunk(w, 'nSHP', (w) => {
-      w.i32(3 + i * 2); writeDict(w, {}); w.i32(1); w.i32(i); writeDict(w, {});
-    });
-  }
+  for (const f of nodesOut) f(w);
   for (const l of layers ?? []) chunk(w, 'LAYR', (w) => { w.i32(l.id); writeDict(w, l.attrs); w.i32(-1); });
   chunk(w, 'RGBA', (w) => {
     for (let i = 1; i <= 256; i++) {

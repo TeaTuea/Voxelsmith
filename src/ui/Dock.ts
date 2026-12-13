@@ -100,6 +100,8 @@ export class Dock {
       chev, h('span', { class: 'dp-title' }, def.title),
       h('div', { class: 'dp-actions' }, ...(def.actions ?? [])),
     );
+    // with several buttons the centred title would sit under them
+    if ((def.actions?.length ?? 0) >= 3) head.classList.add('many');
     const panel = h('section', { class: 'dpanel' + (def.grow ? ' grow' : ''), 'data-id': def.id, 'data-mode': def.mode ?? '' }, head, h('div', { class: 'dp-body' }, def.body));
     chev.addEventListener('click', () => this.toggle(def.id));
     head.addEventListener('dblclick', (e) => { if (!(e.target as HTMLElement).closest('button')) this.toggle(def.id); });

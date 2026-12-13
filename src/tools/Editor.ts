@@ -4,8 +4,8 @@ import type { Vec3 } from '../core/VoxelGrid';
 import type { GhostVoxel, Hit, Viewport } from '../render/Viewport';
 
 export type Action = 'add' | 'erase' | 'paint';
-export type Brush = 'voxel' | 'box' | 'line' | 'face' | 'fill' | 'circle' | 'sphere';
-export type Tool = 'brush' | 'select' | 'pick';
+export type Brush = 'voxel' | 'box' | 'line' | 'face' | 'fill' | 'circle' | 'sphere' | 'pattern';
+export type Tool = 'brush' | 'select' | 'pick' | 'object';
 
 export interface ClipVoxel { x: number; y: number; z: number; c: number; rgb: number }
 export interface Clip { voxels: ClipVoxel[]; size: Vec3; origin: Vec3 }
@@ -30,7 +30,8 @@ type Op =
   | { kind: 'line'; a: Vec3; b: Vec3; axis: number; layer: number; clickMode?: boolean; downX: number; downY: number }
   | { kind: 'face'; cells: Vec3[]; axis: number; dir: number; height: number; origin: THREE.Vector3 }
   | { kind: 'select'; x0: number; y0: number; x1: number; y1: number; mode: 'replace' | 'add' | 'sub' }
-  | { kind: 'floatDrag'; axis: number; value: number; start: THREE.Vector3; startOffset: Vec3; moved: boolean };
+  | { kind: 'floatDrag'; axis: number; value: number; start: THREE.Vector3; startOffset: Vec3; moved: boolean }
+  | { kind: 'objDrag'; axis: number; value: number; start: THREE.Vector3; ids: number[]; d: Vec3; moved: boolean };
 
 const key = (x: number, y: number, z: number) => x + ',' + y + ',' + z;
 const ACTION_COLOR: Record<Action, number> = { add: 0x7dffa0, erase: 0xff6b6b, paint: 0xffd166 };
@@ -50,6 +51,13 @@ export class Editor {
   clipboard: Clip | null = null;
   floating: Floating | null = null;
   hover: Hit | null = null;
+  /** colours that can't be painted over or erased */
+  lockedColors = new Set<number>();
+  /** shape stamped by the pattern brush */
+  pattern: Clip | null = null;
+  private patternAt: Vec3 | null = null;
+  /** objects picked in world mode / the Objects panel (ids) */
+  objSelection = new Set<number>();
   private op: Op | null = null;
   private lastClient = { x: 0, y: 0 };
   private faceCache: { k: string; cells: Vec3[] } | null = null;
@@ -73,7 +81,31 @@ export class Editor {
   // ------------------------------------------------------------ state
   setAction(a: Action) { this.action = a; this.tool = 'brush'; this.changed(); }
   toggleHollow() { this.hollow = !this.hollow; if (this.op?.kind === 'round') this.previewOp(); this.changed(); }
-  setBrush(b: Brush) { this.brush = b; this.tool = 'brush'; this.changed(); }
+  setBrush(b: Brush) {
+    if (b === 'pattern' && !this.pattern) {
+      if (!this.clipboard) { this.onToast('Copy something first: the pattern brush stamps the clipboard'); return; }
+      this.pattern = structuredClone(this.clipboard);
+    }
+    this.brush = b; this.tool = 'brush'; this.changed();
+  }
+  /** Use the clipboard (or a given clip) as the pattern. */
+  setPattern(c: Clip | null = this.clipboard) {
+    if (!c) { this.onToast('Clipboard is empty'); return; }
+    this.pattern = structuredClone(c);
+    this.brush = 'pattern'; this.tool = 'brush';
+    this.changed();
+  }
+  rotatePattern() {
+    const p = this.pattern;
+    if (!p) return;
+    for (const v of p.voxels) { const nx = v.z, nz = p.size[0] - 1 - v.x; v.x = nx; v.z = nz; }
+    p.size = [p.size[2], p.size[1], p.size[0]];
+    this.refreshHover();
+  }
+  toggleColorLock(i: number) {
+    if (this.lockedColors.has(i)) this.lockedColors.delete(i); else this.lockedColors.add(i);
+    this.onChange();
+  }
   setTool(t: Tool) { this.tool = t; this.changed(); }
   setColor(i: number) { this.color = Math.max(1, Math.min(255, i)); this.changed(); }
   toggleMirror(a: number) {
@@ -89,6 +121,9 @@ export class Editor {
   }
 
   private changed() {
+    this.patternAt = null;
+    (this as unknown as { _pk?: string })._pk = undefined;
+    if (this.tool !== 'object') this.vp.setPreviewBox(null);
     this.cancelOp();
     this.onChange();
     this.updateHint();
@@ -113,6 +148,7 @@ export class Editor {
     }
     if (this.tool === 'select') { this.onHint('Drag a box · pull for depth · click · Shift: add · Alt+Shift: remove'); return; }
     if (this.tool === 'pick') { this.onHint('Click a voxel to pick its colour'); return; }
+    if (this.tool === 'object') { this.onHint('Click an object to edit it · drag to move · Shift: add to selection · arrows/PgUp/PgDn: nudge · Tab: back'); return; }
     const verb = { add: 'attach', erase: 'erase', paint: 'paint' }[this.action];
     const hints: Record<Brush, string> = {
       voxel: `Click or drag to ${verb}`,
@@ -122,6 +158,7 @@ export class Editor {
       circle: `Drag out the radius, then move up and click · Shift: flat · H: hollow`,
       sphere: `Drag out the radius from the centre · H: hollow`,
       fill: this.action === 'add' ? 'Click to fill an enclosed area' : `Click to ${verb} connected same-colour voxels`,
+      pattern: `Click to stamp the pattern · R: turn it`,
     };
     this.onHint(hints[this.brush]);
   }
@@ -147,6 +184,7 @@ export class Editor {
   private apply(p: Vec3, action = this.action) {
     for (const q of this.mirrored(p)) {
       const cur = this.doc.grid.get(q[0], q[1], q[2]);
+      if (cur && this.lockedColors.has(cur)) continue;
       if (action === 'add') { if (!cur) this.doc.set(q[0], q[1], q[2], this.color); }
       else if (action === 'erase') { if (cur) this.doc.set(q[0], q[1], q[2], 0); }
       else if (cur) this.doc.set(q[0], q[1], q[2], this.color);
@@ -297,6 +335,12 @@ export class Editor {
     this.lastClient = { x: e.clientX, y: e.clientY };
 
     if (this.floating) return this.floatDown(e);
+    if (this.tool === 'object') return this.objectDown(e);
+    const act = this.doc.activeObject;
+    if (act && this.tool !== 'pick' && !e.altKey) {
+      if (this.doc.isLocked(act)) { this.onToast(`"${act.name}" is on a locked layer`); return; }
+      if (!this.doc.isShown(act)) { this.onToast(`"${act.name}" is hidden`); return; }
+    }
 
     // box height phase: click confirms
     if (this.op?.kind === 'box' && this.op.phase === 'height') { this.commitBox(); return; }
@@ -378,7 +422,76 @@ export class Editor {
       case 'fill':
         this.fill(h);
         break;
+      case 'pattern':
+        this.stamp(h);
+        break;
     }
+  }
+
+  // ------------------------------------------------------------ pattern brush
+  /** Where the pattern goes for a hit: resting on the face like a paste. */
+  private patternOffset(h: Hit): Vec3 | null {
+    const p = this.pattern;
+    if (!p) return null;
+    const axis = this.axisOf(h.normal), n = h.normal[axis];
+    if (this.action === 'add') {
+      // rests on the face, like a paste
+      const anchor: Vec3 = [Math.floor(p.size[0] / 2), Math.floor(p.size[1] / 2), Math.floor(p.size[2] / 2)];
+      anchor[axis] = n > 0 ? 0 : p.size[axis] - 1;
+      return [h.place[0] - anchor[0], h.place[1] - anchor[1], h.place[2] - anchor[2]];
+    }
+    // erase/paint: reaches into the surface from the clicked voxel
+    const o: Vec3 = [h.pos[0] - Math.floor(p.size[0] / 2), h.pos[1] - Math.floor(p.size[1] / 2), h.pos[2] - Math.floor(p.size[2] / 2)];
+    o[axis] = n > 0 ? h.pos[axis] - p.size[axis] + 1 : h.pos[axis];
+    return o;
+  }
+  private stamp(h: Hit) {
+    const p = this.pattern, o = this.patternOffset(h);
+    if (!p || !o) return;
+    const pal = this.doc.palette;
+    this.doc.begin('Stamp pattern');
+    for (const v of p.voxels) {
+      const c = pal.get(v.c) === v.rgb ? v.c : pal.nearest(v.rgb);
+      for (const q of this.mirrored([v.x + o[0], v.y + o[1], v.z + o[2]])) {
+        const cur = this.doc.grid.get(q[0], q[1], q[2]);
+        if (cur && this.lockedColors.has(cur)) continue;
+        if (this.action === 'add') { if (!cur) this.doc.set(q[0], q[1], q[2], c); }
+        else if (this.action === 'erase') { if (cur) this.doc.set(q[0], q[1], q[2], 0); }
+        else if (cur) this.doc.set(q[0], q[1], q[2], c);
+      }
+    }
+    this.doc.end();
+  }
+
+  // ------------------------------------------------------------ world mode (whole objects)
+  private objectDown(e: PointerEvent) {
+    const i = this.vp.pickObject(e.clientX, e.clientY);
+    if (i < 0) { if (!e.shiftKey) { this.objSelection.clear(); this.onChange(); } return; }
+    const o = this.doc.objects[i];
+    if (e.shiftKey && this.objSelection.size) {
+      if (this.objSelection.has(o.id) && this.objSelection.size > 1) this.objSelection.delete(o.id); else this.objSelection.add(o.id);
+    } else if (!this.objSelection.has(o.id)) {
+      this.objSelection = new Set([o.id]);
+      this.doc.setActive(i);
+    } else this.doc.setActive(i);
+    // drag on the ground plane (or an upright plane when looking from the side)
+    const dir = new THREE.Vector3();
+    this.vp.cam.camera.getWorldDirection(dir);
+    let axis = 1;
+    if (Math.abs(dir.y) < 0.35) axis = Math.abs(dir.x) > Math.abs(dir.z) ? 0 : 2;
+    const h = this.vp.castRay(this.vp.ray(e.clientX, e.clientY), o.grid);
+    const value = h ? h.pos[axis] + 0.5 : 0;
+    const start = this.vp.rayPlane(e.clientX, e.clientY, axis, value);
+    if (start) this.op = { kind: 'objDrag', axis, value, start, ids: [...this.objSelection], d: [0, 0, 0], moved: false };
+    this.doc.emit('objects');
+    this.onChange();
+  }
+  /** Nudge the picked objects (world mode). */
+  nudgeObjects(d: Vec3) {
+    const ids = this.objSelection.size ? [...this.objSelection] : [this.doc.activeObject.id];
+    const locked = this.doc.objects.filter((o) => ids.includes(o.id) && this.doc.isLocked(o));
+    if (locked.length) { this.onToast('Locked layer'); return; }
+    this.doc.moveObjects(ids, d);
   }
 
   private selMode(e: PointerEvent | KeyboardEvent): 'replace' | 'add' | 'sub' {
@@ -482,6 +595,18 @@ export class Editor {
       case 'floatDrag':
         this.floatMove(e);
         break;
+      case 'objDrag': {
+        const p = this.vp.rayPlane(e.clientX, e.clientY, op.axis, op.value);
+        if (!p) break;
+        const dd = p.sub(op.start);
+        const nd: Vec3 = [Math.round(dd.x), Math.round(dd.y), Math.round(dd.z)];
+        nd[op.axis] = 0;
+        if (nd[0] || nd[1] || nd[2]) op.moved = true;
+        op.d = nd;
+        this.vp.setObjectOffset(op.ids, nd);
+        this.onHint(`Move ${nd.join(', ')}`);
+        break;
+      }
     }
   }
 
@@ -541,6 +666,12 @@ export class Editor {
       case 'floatDrag':
         this.op = null;
         if (!op.moved) this.commitFloat();
+        break;
+      case 'objDrag':
+        this.op = null;
+        this.vp.setObjectOffset(null);
+        if (op.moved) this.doc.moveObjects(op.ids, op.d, op.ids.length > 1 ? 'Move objects' : 'Move object');
+        this.updateHint();
         break;
     }
     this.refreshHover();
@@ -708,6 +839,7 @@ export class Editor {
     this.op = null;
     if (op?.kind === 'stroke') this.doc.end();
     if (op?.kind === 'select') this.selRect.style.display = 'none';
+    if (op?.kind === 'objDrag') this.vp.setObjectOffset(null);
     this.vp.setPreviewBox(null);
     if (!this.floating) this.vp.setGhost([]);
   }
@@ -729,6 +861,31 @@ export class Editor {
     const h = this.vp.pick(e.clientX, e.clientY, this.tool === 'brush' && this.action === 'add');
     this.hover = h;
     if (!h) { this.vp.setCursor(null); this.vp.setGhost([]); this.onChange(); return; }
+    if (this.tool === 'object') {
+      const i = this.vp.pickObject(e.clientX, e.clientY);
+      const b = i >= 0 ? this.doc.objects[i].grid.bounds() : null;
+      this.vp.setCursor(null);
+      this.vp.setGhost([]);
+      if (b) this.vp.setPreviewBox(b.min, b.max, 0x4da3ff, 0x9fd0ff, 0.06); else this.vp.setPreviewBox(null);
+      this.onChange();
+      return;
+    }
+    if (this.tool === 'brush' && this.brush === 'pattern' && this.pattern) {
+      const o = this.patternOffset(h);
+      this.vp.setCursor(null);
+      if (o) {
+        const key2 = this.pattern.voxels.length + ':' + this.pattern.size.join(',') + ':' + this.action;
+        if (this.patternAt === null || (this as unknown as { _pk?: string })._pk !== key2) {
+          const pal = this.doc.palette;
+          this.vp.setGhost(this.pattern.voxels.map((v) => ({ x: v.x, y: v.y, z: v.z, color: this.action === 'erase' ? 0xff6b6b : pal.get(v.c) === v.rgb ? v.rgb : pal.get(pal.nearest(v.rgb)) })), 0.55);
+          (this as unknown as { _pk?: string })._pk = key2;
+        }
+        this.patternAt = o;
+        this.vp.moveGhost(o);
+      }
+      this.onChange();
+      return;
+    }
     if (this.tool === 'select' || this.tool === 'pick') {
       this.vp.setCursor(h.voxel ? h.pos : null, this.tool === 'select' ? 0x4da3ff : 0xffffff);
       this.vp.setGhost([]);
@@ -819,7 +976,7 @@ export class Editor {
     const coords = this.doc.selectedCoords();
     if (!coords.length) return;
     this.doc.begin('Delete');
-    for (const [x, y, z] of coords) this.doc.set(x, y, z, 0);
+    for (const [x, y, z] of coords) if (!this.lockedColors.has(this.doc.grid.get(x, y, z))) this.doc.set(x, y, z, 0);
     this.doc.end();
     this.doc.setSelection([]);
   }
@@ -828,7 +985,7 @@ export class Editor {
     const coords = this.doc.selectedCoords();
     if (!coords.length) return;
     this.doc.begin('Paint selection');
-    for (const [x, y, z] of coords) this.doc.set(x, y, z, this.color);
+    for (const [x, y, z] of coords) if (!this.lockedColors.has(this.doc.grid.get(x, y, z))) this.doc.set(x, y, z, this.color);
     this.doc.end();
   }
 

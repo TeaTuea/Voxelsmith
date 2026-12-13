@@ -11,6 +11,21 @@ export interface SceneObject {
   id: number; name: string; grid: VoxelGrid; visible: boolean;
   /** kept from the opened file and written back */
   layer?: number; layerHidden?: boolean; rot?: number[][];
+  /** group path shown as a folder in the Objects panel */
+  group?: string;
+  /** animation frames (grid is the frame being shown) */
+  frames?: VoxelGrid[];
+  /** linked copy: shows object `instanceOf` (an id) moved by `offset`; edits go to the original */
+  instanceOf?: number;
+  offset?: Vec3;
+  srcRev?: number;
+  srcGrid?: VoxelGrid;
+}
+export interface Layer { id: number; attrs: Record<string, string> }
+export interface CamState { yaw: number; pitch: number; dist: number; target: Vec3; ortho: boolean }
+const LAYER_COLORS = ['255 204 153', '255 80 80', '246 129 143', '177 83 200', '86 135 210', '80 85 200', '60 165 163', '144 180 75'];
+export function defaultLayers(): Layer[] {
+  return LAYER_COLORS.map((c, i) => ({ id: i, attrs: { _name: String(i), _color: c } }));
 }
 let nextObjId = 1;
 export function newObject(name: string, grid = new VoxelGrid(), visible = true): SceneObject {
@@ -22,7 +37,13 @@ export class VoxDocument {
   /** the object being edited (all editing tools work on this grid) */
   grid = new VoxelGrid();
   /** file layers (names, colours, hidden), written back on save */
-  layers: { id: number; attrs: Record<string, string> }[] = [];
+  layers: Layer[] = defaultLayers();
+  /** layer new objects go on */
+  currentLayer = 0;
+  /** animation frame being shown */
+  frame = 0;
+  /** saved camera views (slots 1-9) */
+  cameras: (CamState | null)[] = [];
   objects: SceneObject[] = [newObject('', this.grid)];
   palette = new Palette();
   bounds = new Bounds(this.grid);
@@ -55,7 +76,17 @@ export class VoxDocument {
   // ---- voxel editing (batched into one undo step) ----
   begin(label: string) {
     if (this.edit) this.end();
-    this.edit = new VoxelEdit(label, this.grid);
+    this.edit = new VoxelEdit(label, this.editTarget().grid);
+  }
+
+  /** where edits really go: an instance's edits land in its original */
+  private editTarget(): { grid: VoxelGrid; off: Vec3 } {
+    const o = this.activeObject;
+    if (o?.instanceOf !== undefined) {
+      const src = this.objects.find((x) => x.id === o.instanceOf);
+      if (src) return { grid: src.grid, off: o.offset ?? [0, 0, 0] };
+    }
+    return { grid: this.grid, off: [0, 0, 0] };
   }
 
   get editing() {
@@ -67,8 +98,10 @@ export class VoxDocument {
     if (!ignoreBounds && v !== 0 && !this.bounds.allows(x, y, z)) return false;
     const auto = !this.edit;
     if (auto) this.begin('Edit');
-    const before = this.grid.set(x, y, z, v);
-    if (before !== v) this.edit!.record(x, y, z, before, v);
+    const t = this.editTarget();
+    const lx = x - t.off[0], ly = y - t.off[1], lz = z - t.off[2];
+    const before = t.grid.set(lx, ly, lz, v);
+    if (before !== v) this.edit!.record(lx, ly, lz, before, v);
     if (auto) this.end();
     else this.emit('voxels');
     return true;
@@ -237,15 +270,196 @@ export class VoxDocument {
     this.emit('objects'); this.emit('selection'); this.emit('bounds'); this.emit('voxels');
   }
 
-  /** every object's voxels in one grid (visible ones only unless `all`) */
+  /** every object's voxels in one grid (shown ones only unless `all`) */
   merged(all = false): VoxelGrid {
+    this.syncInstances();
     if (this.objects.length === 1) return this.objects[0].grid;
     const g = new VoxelGrid();
-    for (const o of this.objects) if (all || o.visible) o.grid.forEach((x, y, z, v) => g.set(x, y, z, v));
+    for (const o of this.objects) if (all || this.isShown(o)) o.grid.forEach((x, y, z, v) => g.set(x, y, z, v));
     return g;
   }
+
+  // ---- layers ----
+  layer(id?: number) { return this.layers.find((l) => l.id === (id ?? 0)); }
+  layerHidden(id?: number) { return this.layer(id)?.attrs._hidden === '1'; }
+  layerLocked(id?: number) { return this.layer(id)?.attrs._lock === '1'; }
+  /** drawn and exported: its own eye is on and its layer isn't hidden */
+  isShown(o: SceneObject) { return o.visible && !this.layerHidden(o.layer); }
+  isLocked(o: SceneObject) { return this.layerLocked(o.layer); }
+  private layerAttr(id: number, k: string, v: string | null) {
+    const l = this.layer(id);
+    if (!l) return;
+    if (v === null) delete l.attrs[k]; else l.attrs[k] = v;
+    this.extraDirty = true;
+    this.markAllDirty();
+    this.emit('objects'); this.emit('voxels'); this.emit('history');
+  }
+  setLayerHidden(id: number, on: boolean) { this.layerAttr(id, '_hidden', on ? '1' : null); }
+  setLayerLocked(id: number, on: boolean) { this.layerAttr(id, '_lock', on ? '1' : null); }
+  renameLayer(id: number, name: string) { this.layerAttr(id, '_name', name); }
+  addLayer() {
+    const id = Math.max(-1, ...this.layers.map((l) => l.id)) + 1;
+    this.layers.push({ id, attrs: { _name: String(id), _color: LAYER_COLORS[id % 8] } });
+    this.extraDirty = true;
+    this.emit('objects'); this.emit('history');
+    return id;
+  }
+  setObjectsLayer(ids: number[], layer: number) {
+    const objs = this.objects.filter((o) => ids.includes(o.id));
+    const before = objs.map((o) => o.layer);
+    this.history.exec(new FnCommand('Move to layer',
+      () => { objs.forEach((o) => { o.layer = layer; o.grid.markAllDirty(); }); this.emit('objects'); this.emit('voxels'); },
+      () => { objs.forEach((o, i) => { o.layer = before[i]; o.grid.markAllDirty(); }); this.emit('objects'); this.emit('voxels'); }));
+  }
+
+  // ---- groups ----
+  setGroup(ids: number[], group: string | undefined) {
+    const objs = this.objects.filter((o) => ids.includes(o.id));
+    const before = objs.map((o) => o.group);
+    this.history.exec(new FnCommand(group ? 'Group' : 'Ungroup',
+      () => { objs.forEach((o) => { if (group) o.group = group; else delete o.group; }); this.emit('objects'); },
+      () => { objs.forEach((o, i) => { if (before[i]) o.group = before[i]; else delete o.group; }); this.emit('objects'); }));
+  }
+
+  // ---- instances ----
+  /** Refresh linked copies whose original changed. */
+  syncInstances() {
+    for (const o of this.objects) {
+      if (o.instanceOf === undefined) continue;
+      const src = this.objects.find((x) => x.id === o.instanceOf);
+      if (!src) { delete o.instanceOf; delete o.offset; continue; }
+      if (o.srcGrid === src.grid && o.srcRev === src.grid.rev) continue;
+      const d = o.offset ?? [0, 0, 0];
+      const old: Vec3[] = [];
+      o.grid.forEach((x, y, z) => old.push([x, y, z]));
+      for (const [x, y, z] of old) o.grid.set(x, y, z, 0);
+      src.grid.forEach((x, y, z, v) => o.grid.set(x + d[0], y + d[1], z + d[2], v));
+      o.srcGrid = src.grid; o.srcRev = src.grid.rev;
+    }
+  }
+  /** New linked copy of an object, placed beside it. */
+  instanceObject(i = this.active) {
+    let src = this.objects[i];
+    if (!src) return;
+    if (src.instanceOf !== undefined) src = this.objects.find((x) => x.id === src.instanceOf) ?? src;
+    const b = src.grid.bounds();
+    const w = b ? b.max[0] - b.min[0] + 2 : 1;
+    const base = this.objects[i];
+    const off: Vec3 = [(base.offset?.[0] ?? 0) + w, base.offset?.[1] ?? 0, base.offset?.[2] ?? 0];
+    const o: SceneObject = { ...newObject(this.uniqueName(src.name || 'obj'), new VoxelGrid(), true), instanceOf: src.id, offset: off, layer: src.layer, group: src.group, rot: src.rot };
+    const list = this.objects.slice();
+    list.splice(i + 1, 0, o);
+    this.objectsCmd('Instance object', list, o);
+    this.syncInstances();
+  }
+  /** Turn a linked copy into a normal object. */
+  unlinkObject(i = this.active) {
+    const o = this.objects[i];
+    if (o?.instanceOf === undefined) return;
+    const src = o.instanceOf, off = o.offset;
+    this.history.exec(new FnCommand('Unlink instance',
+      () => { this.syncInstances(); delete o.instanceOf; delete o.offset; this.emit('objects'); },
+      () => { o.instanceOf = src; o.offset = off; o.srcGrid = undefined; this.syncInstances(); this.emit('objects'); this.emit('voxels'); }));
+  }
+
+  // ---- moving whole objects ----
+  /** Shift objects by `d` (instances just change their offset). One undo step. */
+  moveObjects(ids: number[], d: Vec3, label = 'Move object') {
+    if (!d[0] && !d[1] && !d[2]) return;
+    const objs = this.objects.filter((o) => ids.includes(o.id));
+    const shiftGrid = (g: VoxelGrid, s: number) => {
+      const cells: [number, number, number, number][] = [];
+      g.forEach((x, y, z, v) => cells.push([x, y, z, v]));
+      for (const [x, y, z] of cells) g.set(x, y, z, 0);
+      for (const [x, y, z, v] of cells) g.set(x + d[0] * s, y + d[1] * s, z + d[2] * s, v);
+    };
+    const apply = (s: number) => {
+      this.end();
+      const moved = new Set(objs.filter((o) => o.instanceOf === undefined).map((o) => o.id));
+      for (const o of objs) {
+        if (o.instanceOf !== undefined) {
+          const off = o.offset ?? [0, 0, 0];
+          o.offset = [off[0] + d[0] * s, off[1] + d[1] * s, off[2] + d[2] * s];
+          o.srcGrid = undefined;
+        } else for (const g of o.frames ?? [o.grid]) shiftGrid(g, s);
+      }
+      // copies of a moved original stay where they are
+      for (const o of this.objects) if (o.instanceOf !== undefined && moved.has(o.instanceOf) && !ids.includes(o.id)) {
+        const off = o.offset ?? [0, 0, 0];
+        o.offset = [off[0] - d[0] * s, off[1] - d[1] * s, off[2] - d[2] * s];
+        o.srcGrid = undefined;
+      }
+      this.syncInstances();
+      this.selection.clear();
+      this.emit('voxels'); this.emit('selection'); this.emit('bounds'); this.emit('objects');
+    };
+    this.history.exec(new FnCommand(label, () => apply(1), () => apply(-1)));
+  }
+
+  // ---- animation ----
+  get frameCount() { return Math.max(1, ...this.objects.map((o) => o.frames?.length ?? 1)); }
+  /** Show frame `f` (not undoable: it's a view change). */
+  setFrame(f: number) {
+    f = Math.max(0, Math.min(this.frameCount - 1, f));
+    const act = this.activeObject;
+    this.end();
+    this.frame = f;
+    for (const o of this.objects) if (o.frames) o.grid = o.frames[Math.min(f, o.frames.length - 1)];
+    this.grid = act.grid; this.bounds.grid = act.grid;
+    this.selection.clear();
+    this.syncInstances();
+    this.emit('voxels'); this.emit('selection'); this.emit('bounds'); this.emit('objects');
+  }
+  private framesCmd(label: string, after: Map<SceneObject, VoxelGrid[] | undefined>, frameAfter: number) {
+    const before = new Map<SceneObject, VoxelGrid[] | undefined>();
+    for (const o of after.keys()) before.set(o, o.frames);
+    const frameBefore = this.frame;
+    const apply = (m: Map<SceneObject, VoxelGrid[] | undefined>, f: number) => {
+      for (const [o, fr] of m) { if (fr && fr.length > 1) o.frames = fr; else { if (fr?.[0]) o.grid = fr[0]; delete o.frames; } }
+      this.frame = -1;
+      this.setFrame(f);
+    };
+    this.history.exec(new FnCommand(label, () => apply(after, frameAfter), () => apply(before, frameBefore)));
+  }
+  /** Copy the current frame into a new one right after it (every object). */
+  addFrame() {
+    const f = this.frame, m = new Map<SceneObject, VoxelGrid[] | undefined>();
+    for (const o of this.objects) {
+      if (o.instanceOf !== undefined) continue;
+      const fr = (o.frames ?? [o.grid]).slice();
+      while (fr.length < this.frameCount) fr.push(fr[fr.length - 1].clone());
+      fr.splice(f + 1, 0, fr[f].clone());
+      m.set(o, fr);
+    }
+    this.framesCmd('Add frame', m, f + 1);
+  }
+  deleteFrame() {
+    if (this.frameCount < 2) return;
+    const f = this.frame, m = new Map<SceneObject, VoxelGrid[] | undefined>();
+    for (const o of this.objects) {
+      if (!o.frames) continue;
+      const fr = o.frames.slice();
+      if (f < fr.length) fr.splice(f, 1);
+      m.set(o, fr);
+    }
+    this.framesCmd('Delete frame', m, Math.max(0, f - 1));
+  }
+  moveFrame(from: number, to: number) {
+    const n = this.frameCount;
+    if (from === to || to < 0 || to >= n) return;
+    const m = new Map<SceneObject, VoxelGrid[] | undefined>();
+    for (const o of this.objects) {
+      if (!o.frames) continue;
+      const fr = o.frames.slice();
+      while (fr.length < n) fr.push(fr[fr.length - 1].clone());
+      const [g] = fr.splice(from, 1);
+      fr.splice(to, 0, g);
+      m.set(o, fr);
+    }
+    this.framesCmd('Move frame', m, to);
+  }
   get totalCount() { return this.objects.reduce((n, o) => n + o.grid.count, 0); }
-  markAllDirty() { for (const o of this.objects) o.grid.markAllDirty(); }
+  markAllDirty() { for (const o of this.objects) for (const g of o.frames ?? [o.grid]) g.markAllDirty(); }
 
   private objectsCmd(label: string, after: SceneObject[], activeAfter: SceneObject) {
     const before = this.objects.slice(), activeBefore = this.activeObject;
@@ -261,7 +475,7 @@ export class VoxDocument {
     this.history.exec(new FnCommand(label, () => apply(after, activeAfter), () => apply(before, activeBefore)));
   }
   addObject(name?: string, grid?: VoxelGrid) {
-    const o = newObject(name ?? this.uniqueName('obj'), grid);
+    const o: SceneObject = { ...newObject(name ?? this.uniqueName('obj'), grid), layer: this.currentLayer, group: this.activeObject?.group };
     const list = this.objects.slice();
     list.splice(this.active + 1, 0, o);
     this.objectsCmd('Add object', list, o);
@@ -270,13 +484,16 @@ export class VoxDocument {
   duplicateObject(i = this.active) {
     const src = this.objects[i];
     if (!src) return;
-    const o: SceneObject = { ...newObject(this.uniqueName(src.name || 'obj'), src.grid.clone(), src.visible), layer: src.layer, rot: src.rot };
+    this.syncInstances();
+    const o: SceneObject = { ...newObject(this.uniqueName(src.name || 'obj'), src.grid.clone(), src.visible), layer: src.layer, rot: src.rot, group: src.group };
+    if (src.frames) { o.frames = src.frames.map((g) => (g === src.grid ? o.grid : g.clone())); }
     const list = this.objects.slice();
     list.splice(i + 1, 0, o);
     this.objectsCmd('Duplicate object', list, o);
   }
   deleteObject(i = this.active) {
     if (this.objects.length <= 1) { this.history.exec(new VoxelEditClear(this.grid)); this.emit('voxels'); return; }
+    this.syncInstances();
     const list = this.objects.filter((_, k) => k !== i);
     this.objectsCmd('Delete object', list, list[Math.min(i, list.length - 1)]);
   }
@@ -342,21 +559,27 @@ export class VoxDocument {
   }
 
   /** Replace everything (used by open/new). */
-  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[], objects?: { name: string; grid: VoxelGrid; visible: boolean; layer?: number; layerHidden?: boolean; rot?: number[][] }[], layers?: { id: number; attrs: Record<string, string> }[]) {
-    this.layers = layers ?? [];
+  load(grid: VoxelGrid, palette: Palette, bounds?: BoundsState, materials?: Material[], render?: Partial<RenderSettings>, notes?: string[], objects?: LoadObject[], layers?: Layer[], cameras?: (CamState | null)[]) {
+    this.layers = layers && layers.length ? layers.map((l) => ({ id: l.id, attrs: { ...l.attrs } })) : defaultLayers();
+    this.currentLayer = this.layers[0].id;
+    this.cameras = cameras ? cameras.slice() : [];
+    this.frame = 0;
     this.paletteNotes = notes ? notes.slice() : [];
     this.materials = materials ? materials.map((m) => ({ ...m })) : defaultMaterials();
     this.render = { ...DEFAULT_RENDER, ...(render ?? {}) };
     this.extraDirty = false;
-    if (objects && objects.length > 1) {
-      this.objects = objects.map((o) => ({ ...newObject(o.name, o.grid, o.visible), layer: o.layer, layerHidden: o.layerHidden, rot: o.rot }));
+    if (objects && (objects.length > 1 || objects[0].frames)) {
+      // an object hidden only because its layer is hidden keeps its own eye on
+      this.objects = objects.map((o) => ({ ...newObject(o.name, o.grid, o.visible || !!o.layerHidden), layer: o.layer, rot: o.rot, group: o.group, frames: o.frames && o.frames.length > 1 ? o.frames : undefined, offset: o.offset }));
+      objects.forEach((o, i) => { if (o.instanceOf !== undefined && this.objects[o.instanceOf]) this.objects[i].instanceOf = this.objects[o.instanceOf].id; });
+      for (const o of this.objects) if (o.instanceOf !== undefined) { o.srcGrid = this.objects.find((x) => x.id === o.instanceOf)!.grid; o.srcRev = o.srcGrid.rev; }
     } else {
       const g = new VoxelGrid();
       (objects?.[0]?.grid ?? grid).forEach((x, y, z, v) => g.set(x, y, z, v));
-      this.objects = [newObject(objects?.[0]?.name ?? '', g)];
+      this.objects = [{ ...newObject(objects?.[0]?.name ?? '', g), layer: objects?.[0]?.layer, rot: objects?.[0]?.rot }];
     }
     // start on the first part you can see
-    this.grid = (this.objects.find((o) => o.visible) ?? this.objects[0]).grid;
+    this.grid = (this.objects.find((o) => this.isShown(o)) ?? this.objects[0]).grid;
     this.bounds.grid = this.grid;
     this.palette = palette;
     if (bounds) this.bounds.setState(bounds);
@@ -370,6 +593,21 @@ export class VoxDocument {
     this.emit('objects');
     this.emit('file');
   }
+}
+
+export interface LoadObject {
+  name: string; grid: VoxelGrid; visible: boolean; layer?: number; layerHidden?: boolean; rot?: number[][];
+  group?: string; frames?: VoxelGrid[]; instanceOf?: number; offset?: Vec3;
+}
+
+/** Objects in the form the file writers take (instance links as list indices). */
+export function sceneForSave(doc: VoxDocument): LoadObject[] {
+  doc.syncInstances();
+  const idx = new Map(doc.objects.map((o, i) => [o.id, i]));
+  return doc.objects.map((o) => ({
+    name: o.name, grid: o.frames ? o.frames[0] : o.grid, visible: o.visible, layer: o.layer, rot: o.rot, group: o.group,
+    frames: o.frames, instanceOf: o.instanceOf !== undefined ? idx.get(o.instanceOf) : undefined, offset: o.offset,
+  }));
 }
 
 /** Undoable "clear all voxels" for the last remaining object. */
